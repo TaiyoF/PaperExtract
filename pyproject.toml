@@ -1,0 +1,36 @@
+[project]
+name = "paperextract"
+version = "0.3.0"
+description = "Local extraction of text, tables and formula regions from research PDFs"
+requires-python = ">=3.11"
+readme = "README.md"
+dependencies = ["PyMuPDF>=1.28.2,<3", "fonttools>=4.69.1,<5", "defusedxml>=0.7.1,<1"]
+
+[project.optional-dependencies]
+layout = ["PyMuPDF==2.3", "pymupdf4llm==2.3", "pillow==13.0.0"]
+review = ["docling==2.159.2"]
+
+scan = [
+    "winrt-Windows.Media.Ocr==4!10.0.28000.2957; sys_platform == 'win32' and python_version == '3.11'",
+    "winrt-Windows.Graphics.Imaging==4!10.0.28000.2957; sys_platform == 'win32' and python_version == '3.11'",
+    "winrt-Windows.Storage.Streams==4!10.0.28000.2957; sys_platform == 'win32' and python_version == '3.11'",
+    "winrt-Windows.Globalization==4!10.0.28000.2957; sys_platform == 'win32' and python_version == '3.11'",
+    "winrt-Windows.Foundation==4!10.0.28000.2957; sys_platform == 'win32' and python_version == '3.11'",
+    "winrt-Windows.Foundation.Collections==4!10.0.28000.2957; sys_platform == 'win32' and python_version == '3.11'",
+]
+
+[project.scripts]
+paperextract = "paperextract.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = ["pytest>=8,<10", "lxml>=6.2.1,<7", "ruff>=0.12"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
