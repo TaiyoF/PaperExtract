@@ -667,6 +667,21 @@ def _matching_line(rows, line):
     return spans
 
 
+def _unmarked_superscript_digit(spans):
+    non_blank = [s for s in spans if s["text"].strip()]
+    if not non_blank:
+        return False
+    base = max(non_blank, key=lambda s: s["size"])
+    size = max(base["size"], 0.01)
+    return any(
+        not (s["flags"] & 1)
+        and s["size"] < 0.86 * size
+        and (s["origin"][1] - base["origin"][1]) / size < -0.14
+        and re.fullmatch(r"\d+", s["text"].strip())
+        for s in non_blank
+    )
+
+
 def _leading_note(line, spans, originals):
     """Verify a single printed raised digit at the start of a longer PDF line."""
     if not line.text.startswith("\x04") or len(spans) < 2:
@@ -742,7 +757,7 @@ def _leading_note(line, spans, originals):
             )
             tail, ranges = inline_math_line(rebuilt_spans, has_bracket_pair)
             ranges = tuple(ranges)
-        elif line.ranges:
+        elif line.ranges or _unmarked_superscript_digit(rebuilt_spans):
             return None
         else:
             tail = line.text[1:].lstrip()
@@ -753,6 +768,8 @@ def _leading_note(line, spans, originals):
         tail = line.text[1:].lstrip()
         cut = len(line.text) - len(tail)
         if not tail or any(a < cut for a, _ in line.ranges):
+            return None
+        if not line.ranges and _unmarked_superscript_digit(spans[1:]):
             return None
         ranges = tuple((a - cut, b - cut) for a, b in line.ranges)
     body = replace(
@@ -800,34 +817,42 @@ def repair_note_markers(page, rows, *, trace=None, clean_bell=False, data=None):
     alternatives = [row for block in printed["blocks"] for row in block.get("lines", ())]
     originals = None
     rows = list(rows)
+    attached = {}
     for i, line in enumerate(rows):
         if "\x04" not in line.text and not (clean_bell and "\x07" in line.text):
             continue
-        spans = _matching_line(alternatives, line)
+        suffix, orig_right = attached.get(i, ("", line.right))
+        base_line = replace(line, text=line.text[: -len(suffix)], right=orig_right) if suffix else line
+        spans = _matching_line(alternatives, base_line)
         if not spans:
             continue
         value = " ".join("".join(s["text"] for s in spans).split())
         if (
             clean_bell
-            and "\x07" in line.text
-            and "".join(line.text.replace("\x07", "").split()) == "".join(value.split())
+            and "\x07" in base_line.text
+            and "".join(base_line.text.replace("\x07", "").split()) == "".join(value.split())
         ):
-            rows[i] = replace(line, text=value, ranges=())
+            rows[i] = replace(
+                base_line,
+                text=value + suffix,
+                right=max(base_line.right, line.right),
+                ranges=(),
+            )
             if trace is not None:
                 trace.merge(rows[i], (line,), "note-marker")
             continue
-        separate = re.fullmatch(r"\x04(?:,\s*\d+)*", line.text)
+        separate = re.fullmatch(r"\x04(?:,\s*\d+)*", base_line.text)
         if separate:
             body = rows[i + 1] if i + 1 < len(rows) else None
             if (
                 not body
                 or not re.fullmatch(r"[0-9]+(?:,\s*[0-9]+)*", value)
-                or line.size > 0.8 * body.size
-                or abs(body.y - line.y) > 0.35 * body.size
-                or abs(body.x - line.right) > 0.6 * body.size
+                or base_line.size > 0.8 * body.size
+                or abs(body.y - base_line.y) > 0.35 * body.size
+                or abs(body.x - base_line.right) > 0.6 * body.size
             ):
                 continue
-            left, right = line.x, line.right
+            left, right = base_line.x, base_line.right
         else:
             if originals is None:
                 source = data if data is not None else page.get_text("dict", flags=FLAGS)
@@ -836,7 +861,7 @@ def repair_note_markers(page, rows, *, trace=None, clean_bell=False, data=None):
                     for block in source["blocks"]
                     for j, row in enumerate(block.get("lines", ()))
                 }
-            parsed = _leading_note(line, spans, originals)
+            parsed = _leading_note(base_line, spans, originals)
             if not parsed:
                 continue
             body, mark = parsed
@@ -853,8 +878,15 @@ def repair_note_markers(page, rows, *, trace=None, clean_bell=False, data=None):
             target = rows[j]
             if _power_base(target):
                 rule = "superscript"
+            prev_suffix, prev_right = attached.get(j, ("", target.right))
+            attached[j] = (prev_suffix + marker, prev_right)
             rows[j] = replace(target, text=target.text + marker, right=max(target.right, right))
-            rows[i] = None if separate else body
+            if separate:
+                rows[i] = None
+            elif suffix:
+                rows[i] = replace(body, text=body.text + suffix, right=max(body.right, line.right))
+            else:
+                rows[i] = body
         else:
             if not separate and (
                 body.math
@@ -866,8 +898,9 @@ def repair_note_markers(page, rows, *, trace=None, clean_bell=False, data=None):
             shift = len(marker) + 1
             joined = replace(
                 body,
-                text=marker + " " + body.text,
+                text=marker + " " + body.text + suffix,
                 x=left,
+                right=max(body.right, line.right) if suffix else body.right,
                 ranges=tuple((a + shift, b + shift) for a, b in body.ranges),
             )
             if separate:

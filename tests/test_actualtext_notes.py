@@ -316,3 +316,54 @@ def test_trace_preserves_attached_marker_when_splitting_same_line():
     plain = extract(raw, profile="reading", trace=False).pages[0]
     assert traced.text == plain.text == "¹ bar foo² people changed"
     assert not traced.warnings and not plain.warnings
+    rules = {span["rule"] for block in traced.blocks for span in block["trace"]["spans"]}
+    assert "note-marker" in rules and "paragraph-join" not in rules
+
+
+def test_reverse_paint_order_keeps_attached_note_after_rebuilt_inline_math():
+    with pdf.open() as doc:
+        page = doc.new_page()
+        encoded = "\x04".encode("utf-16-be").hex().encode("ascii")
+
+        def mark_at(x, y, digit):
+            page.insert_text((x, y), digit, fontsize=6)
+            ref = page.get_contents()[-1]
+            doc.update_stream(
+                ref, b"/Span << /ActualText <FEFF" + encoded + b"> >> BDC\n" + doc.xref_stream(ref) + b"\nEMC"
+            )
+
+        tail_x = 45.5 + 15
+        tail_w = pdf.get_text_length(" > 0 and foo")
+        mark_at(tail_x + tail_w, 95, "2")
+        page.insert_text((tail_x + tail_w + 5, 100), "people changed")
+        mark_at(40, 95, "1")
+        page.insert_text((45.5, 100), "α", fontname="japan")
+        page.insert_text((45.5 + 11, 96), "2", fontsize=7)
+        page.insert_text((tail_x, 100), " > 0 and foo ")
+        raw = doc.tobytes()
+
+    traced = extract(raw, profile="reading", trace=True).pages[0]
+    plain = extract(raw, profile="reading", trace=False).pages[0]
+    assert traced.text == plain.text == "¹ α^{2} > 0 and foo² people changed"
+    assert not traced.warnings and not plain.warnings
+    rules = {span["rule"] for block in traced.blocks for span in block["trace"]["spans"]}
+    assert {"note-marker", "math-range"} <= rules and "paragraph-join" not in rules
+
+
+def test_prose_with_unflagged_raised_digit_keeps_warning_instead_of_flattening():
+    with pdf.open() as doc:
+        page = doc.new_page()
+        encoded = "\x04".encode("utf-16-be").hex().encode("ascii")
+        page.insert_text((40, 95), "1", fontsize=6)
+        ref = page.get_contents()[-1]
+        doc.update_stream(
+            ref, b"/Span << /ActualText <FEFF" + encoded + b"> >> BDC\n" + doc.xref_stream(ref) + b"\nEMC"
+        )
+        page.insert_text((45.5, 100), "about 10")
+        w = pdf.get_text_length("about 10")
+        page.insert_text((45.5 + w, 96), "4", fontsize=7)
+        page.insert_text((45.5 + w + 5, 100), " people")
+        raw = doc.tobytes()
+
+    res = extract(raw, profile="reading").pages[0]
+    assert "104" not in res.text or res.warnings
