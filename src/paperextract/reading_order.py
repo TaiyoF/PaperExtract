@@ -3,14 +3,16 @@
 import re
 import unicodedata
 from collections import Counter
+from dataclasses import replace
 from itertools import groupby, pairwise
 from typing import NamedTuple
 
 import pymupdf as pdf
 
-from .paper_math import CJK, EQUATION_NO
+from .paper_math import CJK, EQUATION_NO, SUPERSCRIPT
 
 FLAGS = pdf.TEXTFLAGS_DICT & ~(pdf.TEXT_PRESERVE_IMAGES | pdf.TEXT_PRESERVE_LIGATURES)
+ACTUALTEXT_NOTES_VERSION = 1
 NOTE = re.compile(
     r"^(?:\d{1,3}\s+\D|[∗*†‡]|E-?mail address|https?://doi\.org/|Received \d|Available online )",
     re.IGNORECASE,
@@ -637,8 +639,175 @@ def toc_paragraphs(page, order, typical, notes):
     return parts, groups, toc
 
 
-def assemble_paragraphs(page, rows, groups, toc, restore_formulas):
+def _matching_line(rows, line):
+    """A change to ActualText can change block IDs. Compare page-space boxes."""
+    matches = [
+        row
+        for row in rows
+        if all(
+            abs(a - b) < 1
+            for a, b in zip(row["bbox"], (line.x, line.y, line.right, line.bottom), strict=True)
+        )
+    ]
+    return matches[0]["spans"] if len(matches) == 1 else ()
+
+
+def _leading_note(line, spans, originals):
+    """Verify a single printed raised digit at the start of a longer PDF line."""
+    if not line.text.startswith("\x04") or len(spans) < 2:
+        return None
+    source = originals.get((line.block, line.index))
+    if not source or source.get("dir") != (1, 0):
+        return None
+    original = source["spans"]
+    mark, following = spans[:2]
+    if (
+        len(original) != len(spans)
+        or original[0]["text"] != "\x04"
+        or not re.fullmatch("[0-9]", mark["text"])
+        or any(a["text"] != b["text"] for a, b in zip(original[1:], spans[1:], strict=True))
+        or mark["bbox"] != original[0]["bbox"]
+        or mark["size"] > 0.8 * following["size"]
+        or not 0.15 * following["size"] < following["origin"][1] - mark["origin"][1] < 0.8 * following["size"]
+        or abs(following["bbox"][0] - mark["bbox"][2]) > 0.6 * following["size"]
+    ):
+        return None
+    tail = line.text[1:].lstrip()
+    cut = len(line.text) - len(tail)
+    if not tail or any(a < cut for a, _ in line.ranges):
+        return None
+    boxes = [span["bbox"] for span in spans[1:]]
+    body = replace(
+        line,
+        text=tail,
+        x=boxes[0][0],
+        y=min(b[1] for b in boxes),
+        right=max(b[2] for b in boxes),
+        bottom=max(b[3] for b in boxes),
+        ranges=tuple((a - cut, b - cut) for a, b in line.ranges),
+    )
+    return body, mark
+
+
+def _left_neighbors(rows, left, body):
+    """The base can be taller than the prose or painted after the raised digit."""
+    return [
+        j
+        for j, prev in enumerate(rows)
+        if prev is not None
+        and prev.x < left
+        and abs(prev.right - left) < 0.5 * body.size
+        and max(prev.y, body.y) < min(prev.bottom, body.bottom)
+        and min(abs(prev.y - body.y), abs(prev.bottom - body.bottom)) < 0.35 * body.size
+    ]
+
+
+def _power_base(line):
+    return (
+        line.math
+        or (line.ranges and line.ranges[-1][1] == len(line.text))
+        or re.fullmatch(r"[A-Za-zα-ωΑ-Ω]|\d+(?:\.\d+)?", line.text)
+        or re.search(r"(?:\b(?:10|mm|cm|km|m|sin|cos|tan)|[)\]}])$", line.text)
+    )
+
+
+def repair_note_markers(page, rows, *, trace=None, clean_bell=False, data=None):
+    """Keep source lines intact. Recover only raised note digits with matching geometry."""
+    if not any("\x04" in line.text or clean_bell and "\x07" in line.text for line in rows) or page.rotation:
+        return rows
+
+    def page_lines(flags):
+        return [
+            row for block in page.get_text("dict", flags=flags)["blocks"] for row in block.get("lines", ())
+        ]
+
+    alternatives = page_lines(FLAGS | pdf.TEXT_IGNORE_ACTUALTEXT)
+    originals = None
+    rows = list(rows)
+    for i, line in enumerate(rows):
+        if "\x04" not in line.text and not (clean_bell and "\x07" in line.text):
+            continue
+        spans = _matching_line(alternatives, line)
+        if not spans:
+            continue
+        value = " ".join("".join(s["text"] for s in spans).split())
+        if (
+            clean_bell
+            and "\x07" in line.text
+            and "".join(line.text.replace("\x07", "").split()) == "".join(value.split())
+        ):
+            rows[i] = replace(line, text=value, ranges=())
+            if trace is not None:
+                trace.merge(rows[i], (line,), "note-marker")
+            continue
+        separate = re.fullmatch(r"\x04(?:,\s*\d+)*", line.text)
+        if separate:
+            body = rows[i + 1] if i + 1 < len(rows) else None
+            if (
+                not body
+                or not re.fullmatch(r"[0-9]+(?:,\s*[0-9]+)*", value)
+                or line.size > 0.8 * body.size
+                or abs(body.y - line.y) > 0.35 * body.size
+                or abs(body.x - line.right) > 0.6 * body.size
+            ):
+                continue
+            left, right = line.x, line.right
+        else:
+            if originals is None:
+                source = data if data is not None else page.get_text("dict", flags=FLAGS)
+                originals = {
+                    (block["number"], j): row
+                    for block in source["blocks"]
+                    for j, row in enumerate(block.get("lines", ()))
+                }
+            parsed = _leading_note(line, spans, originals)
+            if not parsed:
+                continue
+            body, mark = parsed
+            value = mark["text"]
+            left, _, right, _ = mark["bbox"]
+
+        owners = _left_neighbors(rows, left, body)
+        if len(owners) > 1:
+            continue
+        rule = "note-marker"
+        marker = value.translate(SUPERSCRIPT)
+        if owners:
+            (j,) = owners
+            target = rows[j]
+            if _power_base(target):
+                rule = "superscript"
+            rows[j] = replace(target, text=target.text + marker, right=max(target.right, right))
+            rows[i] = None if separate else body
+        else:
+            if not separate and (
+                body.math
+                or body.text[:1].isdigit()
+                or not re.search(r"[A-Za-z]{3}|[ぁ-ヺ一-鿿]{2}", body.text)
+            ):
+                continue
+            target = body
+            shift = len(marker) + 1
+            joined = replace(
+                body,
+                text=marker + " " + body.text,
+                x=left,
+                ranges=tuple((a + shift, b + shift) for a, b in body.ranges),
+            )
+            if separate:
+                rows[i] = None
+                rows[i + 1] = joined
+            else:
+                rows[i] = joined
+        if trace is not None:
+            trace.marker(target, line, marker, prepend=not owners, body=None if separate else body, rule=rule)
+    return [line for line in rows if line is not None]
+
+
+def assemble_paragraphs(page, rows, groups, toc, restore_formulas, *, trace=None, notes_prepared=False):
     """Group nonempty positioned lines using the formula reconstruction callback."""
+    if not notes_prepared:
+        rows = repair_note_markers(page, rows, trace=trace)
     sizes = Counter()
     for line in rows:
         sizes[line.size] += len(line.text)

@@ -15,6 +15,7 @@ class _Piece(NamedTuple):
     sources: tuple[tuple[int, int | None], ...]  # PDF block and line, or a whole native block
     rule: str
     ranges: tuple = ()
+    source_slice: slice | None = None
 
 
 def _positions(text):
@@ -108,8 +109,17 @@ class PageTrace:
             sources = tuple(src for p in parts for src in p.sources)
             self.rows[_key(result)] = (_Piece(result.text, sources, rule, result.ranges),)
 
-    def marker(self, target, line, value, *, prepend):
-        marker = _Piece(value, (_key(line),), "note-marker")
+    def marker(self, target, line, value, *, prepend, body=None, rule="note-marker"):
+        key = _key(line)
+        marker = _Piece(value, (key,), rule)
+        if body is not None:
+            # One PDF line supplied both the marker and its following text.
+            # Bound them separately before projecting the math offsets.
+            (original,) = self.rows[key]
+            marker = marker._replace(source_slice=slice(0, 1))
+            self.rows[key] = (
+                original._replace(text=body.text, ranges=body.ranges, source_slice=slice(1, None)),
+            )
         parts = self.rows[_key(target)]
         self.rows[_key(target)] = (marker, *parts) if prepend else (*parts, marker)
 
@@ -194,6 +204,10 @@ class PageTrace:
                 source = (0, len(original.rstrip("\n")))
             elif index < len(self.lines[block["number"]]):
                 source = self.lines[block["number"]][index]
+            if source is not None and piece.source_slice is not None:
+                left, right = source
+                a, b, _ = piece.source_slice.indices(right - left)
+                source = (left + a, left + b) if a < b else None
 
         def emit(rule, a, b, origin=source):
             if a < b:

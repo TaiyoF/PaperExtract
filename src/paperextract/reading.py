@@ -59,6 +59,7 @@ from .reading_order import (  # noqa: F401 - preserve existing imports from read
     margin,
     margin_column_order,
     parse_toc_folio,
+    repair_note_markers,
     running_heads,
     single_column,
     strip_toc_leader,
@@ -231,7 +232,9 @@ def paragraphs(page, heads, groups=None, toc=None, *, margin_blocks=None):
     )
 
 
-def paragraphs_from_lines(page, source_lines, groups=None, toc=None, *, margin_blocks=None, trace=None):
+def paragraphs_from_lines(
+    page, source_lines, groups=None, toc=None, *, margin_blocks=None, trace=None, notes_prepared=False
+):
     on_merge = trace.merge if trace is not None else None
     rows = combine_limits(source_lines, on_merge=on_merge)
     if not rows and margin_blocks is not None:
@@ -240,4 +243,4 @@ def paragraphs_from_lines(page, source_lines, groups=None, toc=None, *, margin_b
         # A slide or scan may contain nothing but a number or running title.
         return page.get_text("text", flags=FLAGS).strip()
     restore = partial(restore_formulas, on_merge=on_merge) if on_merge is not None else restore_formulas
-    return assemble_paragraphs(page, rows, groups, toc, restore)
+    return assemble_paragraphs(page, rows, groups, toc, restore, trace=trace, notes_prepared=notes_prepared)

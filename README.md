@@ -220,6 +220,8 @@ uv run --locked --extra layout python tools/check_accuracy.py --set evaluation
 - 2 からは，分母を先に描いた PDF でも分母を式と本文に二重に出力せず，追跡時にも同じ行を一度だけ記録します。[描画順の検査](tests/test_inline_fractions.py)
 - 3 では，幅の広い分母だけが本文の近くにある場合も，横線の上に短い分子が一つあり，両方の中心が同じ本文行の高さに収まるときに分数を復元します。分子が複数の断片に分かれる場合や，分母と後続の本文が一行にまとめられた場合は，復元できないことがあります。[幅と位置の検査](tests/test_wide_inline_fractions.py)
 
+`reading_order.ACTUALTEXT_NOTES_VERSION` が 1 の版では，PDF の `/ActualText` が上付きの注番号を `U+0004` に置き換えているとき，`reading.paragraphs` と `profile="reading"` が同じ位置の印字と周囲の文字の大きさ・位置を照合します。注番号と本文が同じ行に入る場合も，`trace=True` では注番号と後続の式を別々に追えます。印字を確認できない場合は制御文字を残します。`raw_text` と元ブロックの文字列は補正前のままです。[注番号と出典の検査](tests/test_actualtext_notes.py)
+
 ### 新しい環境での全件検査
 
 リポジトリ直下で uv を使います。次のコマンドで `uv.lock` の依存関係をそろえ，Ruff，Python の全テスト，Rust の整形検査とテスト，その場でビルドした拡張での同じ Python テストを順に実行します。初回は依存関係の取得が必要です。拡張は一時フォルダに置き，読み込み元を検査します。

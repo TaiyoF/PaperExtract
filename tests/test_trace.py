@@ -182,8 +182,20 @@ def test_actualtext_note_above_math_does_not_inherit_the_equation():
         data = doc.tobytes()
     pg = extract(data, profile="reading", trace=True).pages[0]
     assert pg.text == extract(data, profile="reading").pages[0].text == "¹ α^{2} > 0 and prose."
-    assert list(_spans(pg, "note-marker")) == [(0, "\x04", "¹", 0)]
-    assert list(_spans(pg, "math-range")) == [(1, "α2", "α^{2}", 2)]
+    # MuPDF may put the marker and the formula in the same source block.
+    # Derive the block IDs and exact source offsets from the untouched PDF.
+    with pdf.open(stream=data, filetype="pdf") as original:
+        blocks = original[0].get_text("blocks", sort=False)
+    assert [b[4] for b in blocks] in (["\x04\n", "α2 > 0 and prose.\n"], ["\x04α2 > 0 and prose.\n"])
+    assert [b["trace"]["original"] for b in pg.blocks] == [b[4] for b in blocks]
+    for rule, token, output, start in [("note-marker", "\x04", "¹", 0), ("math-range", "α2", "α^{2}", 2)]:
+        (source,) = [b for b in blocks if token in b[4]]
+        assert list(_spans(pg, rule)) == [(source[5], token, output, start)]
+        (block,) = [b for b in pg.blocks if b["number"] == source[5]]
+        (span,) = [s for s in block["trace"]["spans"] if s["rule"] == rule]
+        offset = source[4].index(token)
+        assert span["source"] == [offset, offset + len(token)]
+        assert span["output"] == [start, start + len(output)]
 
 
 def test_ligature_expansion_and_a_following_superscript_use_distinct_offsets():

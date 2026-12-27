@@ -2,10 +2,7 @@
 
 import itertools
 import re
-from dataclasses import replace
 from statistics import median
-
-import pymupdf as pdf
 
 from . import reading
 from .tables import CAPTION
@@ -92,69 +89,6 @@ def _continue(prev, cur, peers):
     return sum(abs(p.right - prev.right) < 0.8 * em and abs(p.x - prev.x) < 1.4 * em for p in peers) >= 3
 
 
-def _note_markers(page, lines, trace=None):
-    """Broken ActualText can map several different raised note markers to U+0004."""
-    if page.rotation or not any("\x04" in line.text or "\x07" in line.text for line in lines):
-        return lines
-    alternatives = page.get_text("dict", flags=reading.FLAGS | pdf.TEXT_IGNORE_ACTUALTEXT)
-    spans = [t for b in alternatives["blocks"] for t in b.get("lines", [])]
-    result = []
-    for i, line in enumerate(lines):
-        if "\x04" not in line.text and "\x07" not in line.text:
-            result.append(line)
-            continue
-        matches = [
-            "".join(s["text"] for s in row["spans"]).strip()
-            for row in spans
-            if abs(row["bbox"][0] - line.x) < 1
-            and abs(row["bbox"][1] - line.y) < 1
-            and abs(row["bbox"][2] - line.right) < 1
-        ]
-        if len(matches) != 1:
-            result.append(line)
-            continue
-        value = " ".join(matches[0].split())
-        if "\x07" in line.text and "".join(line.text.replace("\x07", "").split()) == "".join(value.split()):
-            # The alternative text has different character offsets.
-            result.append(replace(line, text=value, ranges=()))
-            if trace is not None:
-                trace.merge(result[-1], (line,), "note-marker")
-            continue
-        after = lines[i + 1] if i + 1 < len(lines) else None
-        if (
-            not re.fullmatch(r"\x04(?:,\s*\d+)*", line.text)
-            or not re.fullmatch(r"\d+(?:,\s*\d+)*", value)
-            or not after
-            or line.size > 0.8 * after.size
-            or abs(after.y - line.y) > 0.35 * after.size
-            or abs(after.x - line.right) > 0.6 * after.size
-        ):
-            result.append(line)
-            continue
-        # Keep the marker at the adjacent word, out of the main numerical data.
-        marker = value.translate(reading.SUPERSCRIPT)
-        if (
-            result
-            and abs(result[-1].right - line.x) < 0.5 * after.size
-            and abs(result[-1].y - after.y) < 0.35 * after.size
-        ):
-            prev = result[-1]
-            result[-1] = replace(prev, text=prev.text + marker, right=line.right)
-            if trace is not None:
-                trace.marker(prev, line, marker, prepend=False)
-        else:
-            shift = len(marker) + 1
-            lines[i + 1] = replace(
-                after,
-                text=marker + " " + after.text,
-                x=line.x,
-                ranges=tuple((a + shift, b + shift) for a, b in after.ranges),
-            )
-            if trace is not None:
-                trace.marker(after, line, marker, prepend=True)
-    return result
-
-
 def _leading_table(rows, width, trace=None):
     """Keep full-width rows above two-column Japanese prose together."""
     if not rows or not CAPTION.match(min(rows, key=lambda x: x.y).text):
@@ -217,10 +151,12 @@ def reflow(page, omitted, *, trace=None):
     groups = []
     toc = {}
     lines = list(reading.lines(page, set(), margin_blocks=omitted, data=data, trace=trace))
+    lines = reading.repair_note_markers(page, lines, trace=trace, clean_bell=True, data=data)
     del data
-    lines = _note_markers(page, lines, trace)
     table, lines = _leading_table(lines, page.rect.width, trace) if not page.rotation else ("", lines)
-    value = reading.paragraphs_from_lines(page, lines, groups, toc, margin_blocks=omitted, trace=trace)
+    value = reading.paragraphs_from_lines(
+        page, lines, groups, toc, margin_blocks=omitted, trace=trace, notes_prepared=True
+    )
     if table:
         table += "\n\n" if value else ""
     # A raised ² may be sorted just after the opening parenthesis. Restore
