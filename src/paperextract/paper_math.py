@@ -1,7 +1,9 @@
-"""PDF span-level math decoding and inline TeX recovery."""
+"""Decode PDF math spans and combine positioned limits and fraction terms."""
 
 import re
 import unicodedata
+from dataclasses import replace
+from itertools import pairwise
 
 CJK = re.compile(r"[\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\uff01-\uff60]")
 SUPERSCRIPT = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
@@ -388,3 +390,70 @@ def inline_math_line(spans, has_bracket_pair=False):
         if INLINE_MATH_SIGNAL.search(seg) or re.fullmatch(r"[A-Za-z](?:\s*,\s*[A-Za-z])*", seg):
             cleaned.append((a, b))
     return text, tuple(cleaned)
+
+
+def combine_limits(rows):
+    # PyMuPDF may put the lower bound and rest of the same sentence in a new block.
+    out = []
+    for line in rows:
+        if (
+            out
+            and line.text.startswith("_{")
+            and re.search(r"[∑∏∫]\^{[^}]+}$", out[-1].text)
+            and abs(line.x - out[-1].right) < line.size
+            and abs(line.y - out[-1].y) < line.size
+        ):
+            prev = out.pop()
+            n = len(prev.text)
+            ranges = prev.ranges
+            tail = line.ranges
+            if ranges and tail and tail[0][0] == 0:
+                ranges = ranges[:-1] + ((ranges[-1][0], n + tail[0][1]),)
+                tail = tail[1:]
+            line = replace(
+                prev,
+                text=prev.text + line.text,
+                right=max(prev.right, line.right),
+                bottom=max(prev.bottom, line.bottom),
+                ranges=ranges + tuple((a + n, b + n) for a, b in tail),
+            )
+        out.append(line)
+    return out
+
+
+def fraction_text(top, bottom):
+    # Prefixes such as "p(x|y) =" can share a span with the numerator.
+    prefix, sep, numerator = top.rpartition("=")
+    numerator = numerator.strip()
+    if re.fullmatch(r"[A-Za-z]\([^()]*\)|\d+", numerator) and re.fullmatch(r"[A-Za-z]\([^()]*\)|\d+", bottom):
+        return top + "/" + bottom
+    return (prefix + sep + " " if sep else "") + r"\frac{" + numerator + "}{" + bottom.strip() + "}"
+
+
+def denominator_parts(rows, used, top, den, left, right):
+    """Collect simple operands painted in a text font on the denominator baseline."""
+    parts = [den]
+    center = (den.y + den.bottom) / 2
+    for row in rows:
+        if row is top or row is den or row.x >= right or row.right <= left:
+            continue
+        if not den.y < (row.y + row.bottom) / 2 < den.bottom:
+            continue
+        if (
+            row.math
+            or id(row) in used
+            or row.x < left - 1
+            or row.right > right + 1
+            or abs(row.size - den.size) > 0.15 * den.size
+            or abs((row.y + row.bottom) / 2 - center) > 0.2 * den.size
+        ):
+            return
+        parts.append(row)
+    if len(parts) == 1:
+        return
+    parts.sort(key=lambda row: row.x)
+    if any(a.right > b.x + 0.5 for a, b in pairwise(parts)):
+        return
+    text = "".join(p.text.replace(" ", "") for p in parts)
+    if re.fullmatch(r"(?:\d+(?:\.\d+)?|[A-Za-z])(?:[+−-](?:\d+(?:\.\d+)?|[A-Za-z]))+", text):
+        return text, parts
