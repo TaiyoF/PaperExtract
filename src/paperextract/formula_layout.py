@@ -9,10 +9,11 @@ from typing import Any, NamedTuple
 from .paper_math import CJK, EQUATION_NO, OPERATOR, RESULT, SUPERSCRIPT, denominator_parts, fraction_text
 from .reading_order import FLAGS
 
-# Older API 1 readers have no marker and can emit an inline denominator twice.
-INLINE_FRACTIONS_VERSION = 2
+# API 1: unmarked readers predate unique consumption (2) and wide pairs (3).
+INLINE_FRACTIONS_VERSION = 3
 
 EQUATION_TAG = re.compile(r"[(（](\d+(?:\.\d+)*)[)）]$")
+_LIMIT_OPERATORS = ("∑", "∏", "∫")
 
 
 def reconstruct(page, rows, em, *, display_rows, row_index=None, on_merge=None):
@@ -61,6 +62,19 @@ class _Fraction(NamedTuple):
     def leads_to(self, line, em):
         return self.right - 1 <= line.x <= self.right + 1.5 * em
 
+    def centered_on(self, host, em):
+        """A short numerator over a wider denominator within the same prose line."""
+        top, bottom = self.top, self.bottom
+        return (
+            self.offset(host) < 0.2 * em
+            and host.y <= _middle(top) < self.y < _middle(bottom) <= host.bottom
+            and abs(top.bottom - self.y) < 0.3 * em
+            and abs(bottom.y - self.y) < 0.3 * em
+            and bottom.x < top.x < top.right < bottom.right
+            and abs(top.x + top.right - self.x - self.right) < 0.5 * em
+            and abs(bottom.x + bottom.right - self.x - self.right) < 0.5 * em
+        )
+
 
 class _Formulas:
     """Share the fraction pairs and consumed line identities across both passes on a page."""
@@ -83,7 +97,7 @@ class _Formulas:
         # A fraction bar is stronger evidence than the text order, especially where
         # a denominator and the next inline expression share a PDF text block.
         em = self.em
-        fractions = {}
+        fractions, top_gaps = {}, {}
         for path in self.page.get_cdrawings():
             x, y, right, end = path["rect"]
             if not (end - y < em * 0.12 and em * 0.3 < right - x < em * 14):
@@ -105,6 +119,7 @@ class _Formulas:
             top = min(tops, key=lambda f: abs(f.bottom - y), default=None)
             if top is None:
                 continue
+            top_gaps[id(top)] = min(top_gaps.get(id(top), inf), abs(top.bottom - y))
             bottoms = (
                 f
                 for f in self.math
@@ -116,7 +131,14 @@ class _Formulas:
             bottom = min(bottoms, key=lambda f: abs(f.y - y), default=None)
             if bottom and "=" not in bottom.text:
                 fractions[id(top)] = _Fraction(top, bottom, x, right, y)
-        return fractions
+        # A lower operand fused to prose may be missing from the math rows.
+        # Never borrow the next numerator when it sits closer to its own bar,
+        # even if that next bar has no independent denominator either.
+        return {
+            key: pair
+            for key, pair in fractions.items()
+            if abs(pair.bottom.y - pair.y) <= top_gaps.get(id(pair.bottom), inf)
+        }
 
     def _unused(self, lines):
         # Stay lazy. Callers may use a line up while they are still reading the rest.
@@ -182,13 +204,14 @@ class _Formulas:
                 (nearby if l.math else fragments).append(l)
         inputs = fragments.copy() if self.on_merge is not None else None
         expressions = []
-        for line in self._unused(self._inline_order(nearby)):
+        terms = self._inline_order(host, nearby)
+        for line in self._unused(terms):
             # Claim each independent term once. _expression claims its actual
             # denominator or limit, so it cannot also be emitted on its own.
             self.used.add(id(line))
             if inputs is not None:
                 inputs.append(line)
-            expressions.append((line.x, self._expression(line, nearby, inputs)))
+            expressions.append((line.x, self._expression(line, terms, inputs)))
         pieces = expressions + [piece for l in fragments for piece in self._pieces(l, host, nearby)]
         text = ("" if CJK.search(host.text) else " ").join(t for _, t in sorted(pieces))
         self.used.update(map(id, fragments))
@@ -200,28 +223,73 @@ class _Formulas:
             math=True,
             expressions=tuple(t for _, t in sorted(expressions)),
             ranges=(),
-            cmex_display=any(l.cmex_display for l in (host, *nearby)),
+            cmex_display=any(l.cmex_display for l in (host, *terms)),
         )
         if self.on_merge is not None:
             self.on_merge(result, inputs, "inline-formula")
         return result
 
-    def _inline_order(self, nearby):
+    @cached_property
+    def _by_denominator(self):
+        """Do not infer a numerator when more than one bar claims the same lower line."""
+        pairs = {}
+        for rule in self.fractions.values():
+            key = id(rule.bottom)
+            pairs[key] = rule if key not in pairs else None
+        return pairs
+
+    def _single_numerator(self, pair, host):
+        top = pair.top
+        if top.text in _LIMIT_OPERATORS or id(top) in self.numbers or id(pair.bottom) in self.numbers:
+            return False
+        if not pair.centered_on(host, self.em):
+            return False
+        # Veto an incomplete numerator (including separately drawn exponents)
+        # or a digit that could belong to other text above an underline.
+        for other in self.rows:
+            if other is host or other is top or other is pair.bottom:
+                continue
+            if (
+                other.x < pair.right
+                and other.right > pair.x
+                and _middle(other) < pair.y
+                and other.bottom > top.y
+                and (_middle(other) >= host.y or other.size < top.size)
+            ):
+                return False
+            if (
+                not other.math
+                and abs(_middle(other) - _middle(top)) < 0.3 * min(other.size, top.size)
+                and _overlaps(other.x, other.right, top.x, top.right, 0.5 * self.em)
+            ):
+                return False
+        return True
+
+    def _inline_order(self, host, nearby):
         """Resolve in-band fractions top down before their denominators, even in reverse PDF order."""
-        if not self.fractions or len(nearby) < 2:
+        if not self.fractions:
             return nearby
         band = set(map(id, nearby))
+        # Search is complete. Only bring in the already paired upper line,
+        # never extend the search from it to neighboring prose or displays.
+        missing = []
+        for line in nearby:
+            pair = self._by_denominator.get(id(line))
+            if not pair or id(pair.top) in band or id(pair.top) in self.used:
+                continue
+            if self._single_numerator(pair, host):
+                missing.append(pair.top)
 
         def priority(line):
             rule = self.fractions.get(id(line))
             return rule.y if rule and id(rule.bottom) in band else inf
 
-        return sorted(nearby, key=priority)
+        return sorted(nearby + missing, key=priority)
 
     def _expression(self, line, nearby, attached):
         """Attach the limit or denominator painted apart from an inline expression."""
         em = self.em
-        if line.text in ("∑", "∏", "∫"):
+        if line.text in _LIMIT_OPERATORS:
             for l in self._unused(self.math):
                 if (
                     l.size < line.size * 0.88

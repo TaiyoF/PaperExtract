@@ -215,7 +215,10 @@ uv run --locked --extra layout python tools/check_accuracy.py --set evaluation
 
 段落読み取りの `READING_API` は 1 です。Library に取り込む際は，このリポジトリの同一コミットから `reading_order.py`，`paper_math.py`，`formula_layout.py` をまとめてコピーします。`combine_limits` と `reconstruct` のキーワード引数 `on_merge` は省略できます。[単独動作の検査](tests/test_reader_bundle.py)では，3 ファイルだけを取り出し，従来の呼び出しで本文・行グループ・目次番号・数式を確認します。
 
-行内分数の処理は `getattr(formula_layout, "INLINE_FRACTIONS_VERSION", 1)` で判別できます。2 では，分母を先に描いた PDF でも分母を式と本文に二重に出力せず，追跡時にも同じ行を一度だけ記録します。[検査例](tests/test_inline_fractions.py)
+行内分数の処理は `getattr(formula_layout, "INLINE_FRACTIONS_VERSION", 1)` で判別できます。
+
+- 2 からは，分母を先に描いた PDF でも分母を式と本文に二重に出力せず，追跡時にも同じ行を一度だけ記録します。[描画順の検査](tests/test_inline_fractions.py)
+- 3 では，幅の広い分母だけが本文の近くにある場合も，横線の上に短い分子が一つあり，両方の中心が同じ本文行の高さに収まるときに分数を復元します。分子が複数の断片に分かれる場合や，分母と後続の本文が一行にまとめられた場合は，復元できないことがあります。[幅と位置の検査](tests/test_wide_inline_fractions.py)
 
 ### 新しい環境での全件検査
 

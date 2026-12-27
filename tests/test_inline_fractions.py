@@ -264,4 +264,4 @@ def test_real_pdf_inline_fraction_is_not_repeated_in_body_or_trace(reverse):
 
 def test_fraction_revision_is_distinct_from_the_reader_api():
     assert READING_API == 1
-    assert getattr(formula_layout, "INLINE_FRACTIONS_VERSION", 1) == 2
+    assert getattr(formula_layout, "INLINE_FRACTIONS_VERSION", 1) == 3
