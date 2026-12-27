@@ -3,10 +3,14 @@
 import re
 from dataclasses import replace
 from functools import cached_property
+from math import inf
 from typing import Any, NamedTuple
 
 from .paper_math import CJK, EQUATION_NO, OPERATOR, RESULT, SUPERSCRIPT, denominator_parts, fraction_text
 from .reading_order import FLAGS
+
+# Older API 1 readers have no marker and can emit an inline denominator twice.
+INLINE_FRACTIONS_VERSION = 2
 
 EQUATION_TAG = re.compile(r"[(（](\d+(?:\.\d+)*)[)）]$")
 
@@ -96,7 +100,9 @@ class _Formulas:
                     and abs(f.x + f.right - x - right) < em * 0.5
                 )
             )
-            top = next(tops, None)
+            # At tight spacing the previous denominator or the next numerator
+            # can also pass the windows. Compare the edges facing this bar.
+            top = min(tops, key=lambda f: abs(f.bottom - y), default=None)
             if top is None:
                 continue
             bottoms = (
@@ -107,7 +113,7 @@ class _Formulas:
                 and f.bottom > y + em * 0.5
                 and _within(f, x, right, em * 0.25)
             )
-            bottom = next(bottoms, None)
+            bottom = min(bottoms, key=lambda f: abs(f.y - y), default=None)
             if bottom and "=" not in bottom.text:
                 fractions[id(top)] = _Fraction(top, bottom, x, right, y)
         return fractions
@@ -174,11 +180,18 @@ class _Formulas:
             extra = [l for l in level if right - 0.1 * em <= l.x <= right + em and l.right > right]
             for l in extra:
                 (nearby if l.math else fragments).append(l)
-        attached = [] if self.on_merge is not None else None
-        expressions = [(l.x, self._expression(l, nearby, attached)) for l in nearby]
+        inputs = fragments.copy() if self.on_merge is not None else None
+        expressions = []
+        for line in self._unused(self._inline_order(nearby)):
+            # Claim each independent term once. _expression claims its actual
+            # denominator or limit, so it cannot also be emitted on its own.
+            self.used.add(id(line))
+            if inputs is not None:
+                inputs.append(line)
+            expressions.append((line.x, self._expression(line, nearby, inputs)))
         pieces = expressions + [piece for l in fragments for piece in self._pieces(l, host, nearby)]
         text = ("" if CJK.search(host.text) else " ").join(t for _, t in sorted(pieces))
-        self.used.update(map(id, fragments + nearby))
+        self.used.update(map(id, fragments))
         result = replace(
             host,
             x=left,
@@ -190,8 +203,20 @@ class _Formulas:
             cmex_display=any(l.cmex_display for l in (host, *nearby)),
         )
         if self.on_merge is not None:
-            self.on_merge(result, fragments + nearby + attached, "inline-formula")
+            self.on_merge(result, inputs, "inline-formula")
         return result
+
+    def _inline_order(self, nearby):
+        """Resolve in-band fractions top down before their denominators, even in reverse PDF order."""
+        if not self.fractions or len(nearby) < 2:
+            return nearby
+        band = set(map(id, nearby))
+
+        def priority(line):
+            rule = self.fractions.get(id(line))
+            return rule.y if rule and id(rule.bottom) in band else inf
+
+        return sorted(nearby, key=priority)
 
     def _expression(self, line, nearby, attached):
         """Attach the limit or denominator painted apart from an inline expression."""

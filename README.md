@@ -213,7 +213,9 @@ uv run --locked --extra layout python tools/check_accuracy.py --set evaluation
 - **別資料との照合**　[companions.py](src/paperextract/companions.py) は抽出結果に XML などの補足情報を加えます。[review.py](src/paperextract/review.py) は指定時だけ Docling で問題のあるページを再確認します。
 - **保存**　[cache.py](src/paperextract/cache.py) の `RULE_INPUTS` は，記号補正・読み順・数式・表などの処理別にファイルを列挙します。どれかが変わると PDF 全体を再抽出します。ソースを取得できない場合はキャッシュを使いません。新しい抽出条件は `engine.extract` の `options` に加えます。[検査](tests/test_cache_rules.py)では分類漏れを調べ，同じバージョンのまま上付きの規則だけを変えて再抽出を確認します。リリース時は [`__version__`](src/paperextract/__init__.py) と [配布設定](pyproject.toml) をそろえ，`uv lock` で `uv.lock` も更新します。
 
-段落読み取りの `READING_API` は 1 です。Library に取り込む際は，このリポジトリの同一コミットから `reading_order.py`，`paper_math.py`，`formula_layout.py` をまとめてコピーします。`combine_limits` と `reconstruct` の新しいキーワード引数 `on_merge` は省略できます。[単独動作の検査](tests/test_reader_bundle.py)では，3 ファイルだけを取り出し，従来の呼び出しで本文・行グループ・目次番号・数式を確認します。
+段落読み取りの `READING_API` は 1 です。Library に取り込む際は，このリポジトリの同一コミットから `reading_order.py`，`paper_math.py`，`formula_layout.py` をまとめてコピーします。`combine_limits` と `reconstruct` のキーワード引数 `on_merge` は省略できます。[単独動作の検査](tests/test_reader_bundle.py)では，3 ファイルだけを取り出し，従来の呼び出しで本文・行グループ・目次番号・数式を確認します。
+
+行内分数の処理は `getattr(formula_layout, "INLINE_FRACTIONS_VERSION", 1)` で判別できます。2 では，分母を先に描いた PDF でも分母を式と本文に二重に出力せず，追跡時にも同じ行を一度だけ記録します。[検査例](tests/test_inline_fractions.py)
 
 ### 新しい環境での全件検査
 
