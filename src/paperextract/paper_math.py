@@ -388,7 +388,7 @@ def inline_math_line(spans, has_bracket_pair=False):
     return text, tuple(cleaned)
 
 
-def combine_limits(rows):
+def combine_limits(rows, *, on_merge=None):
     # PyMuPDF may put the lower bound and rest of the same sentence in a new block.
     out = []
     for line in rows:
@@ -406,13 +406,16 @@ def combine_limits(rows):
             if ranges and tail and tail[0][0] == 0:
                 ranges = ranges[:-1] + ((ranges[-1][0], n + tail[0][1]),)
                 tail = tail[1:]
-            line = replace(
+            combined = replace(
                 prev,
                 text=prev.text + line.text,
                 right=max(prev.right, line.right),
                 bottom=max(prev.bottom, line.bottom),
                 ranges=ranges + tuple((a + n, b + n) for a, b in tail),
             )
+            if on_merge is not None:
+                on_merge(combined, (prev, line), "limits")
+            line = combined
         out.append(line)
     return out
 

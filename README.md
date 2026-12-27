@@ -56,7 +56,7 @@ paperextract paper.pdf --tables auto --formulas auto --format bundle -o result
 python -m pip install ./native
 ```
 
-インストール後は，対象の処理で自動的に拡張を使います。通常の Python 版と比較したいときは，Python を起動する前に環境変数 `PAPEREXTRACT_DISABLE_NATIVE` を `1` にしてください。どちらの版も，表の検出には上記の `layout` を使います。
+PaperExtract 0.4.0 は `paperextract-accel` 0.2.0（拡張 API 3）を使います。Rust は行の近傍と列までの距離を計算します。どのセルをどの列に採用するかは常に Python が判定します。拡張がない場合や旧バージョンの場合は Python だけで動作します。拡張を無効にするときは，Python の起動前に環境変数 `PAPEREXTRACT_DISABLE_NATIVE` を `1` にしてください。
 
 ## Python からの使い方
 
@@ -80,6 +80,30 @@ data = doc.as_dict()
 表や数式を抽出する場合は `.[layout]` をインストールした環境で実行します。
 
 ## 用途別の使い方
+
+### 元のブロックと補正後の本文を照合する
+
+`extract(..., trace=True)` または `--trace --format json` で，本文のどこがどの規則で変わったかを確認できます。`--format bundle` では `document.json` に記録します。
+
+```python
+from paperextract import extract
+
+doc = extract("paper.pdf", profile="reading", trace=True)
+for page in doc.pages:
+    for block in page.blocks:
+        trace = block["trace"]
+        for span in trace["spans"]:
+            if span["source"] is None:
+                continue
+            a, b = span["source"]
+            x, y = span["output"]
+            print(page.number, block["number"], block["bbox"], span["rule"],
+                  trace["original"][a:b], "→", page.text[x:y])
+```
+
+`source` は記号補正前のブロック内，`output` は読み順や改行を整えた `page.text` 内の文字範囲です。どちらも Python の文字列と同じく，0 から数え，終了位置を含みません。たとえば `superscript` は `2` から `²`，`math-superscript` は `2` から `^{2}` への補正を示します。行全体の範囲と個別の補正範囲は重なることがあります。
+
+分数のように複数の行を組み直した場合は，各行から式全体をたどれます。柱のように本文に出ないブロックでは `spans` が空です。原本のブロック番号と矩形を照合できないときは `original` と `source` が `null`，出力順を照合できないときは `unmapped` が `true` になります。OCR の推定結果には `page.scan` を使います。通常の抽出では `trace` を作りません。
 
 ### スキャン PDF を読む（Windows 内蔵 OCR）
 
@@ -116,6 +140,8 @@ paperextract paper.pdf --companion paper.xml --format bundle -o checked
 
 `--cache-dir` を指定すると，抽出結果をローカルにキャッシュして 2 回目以降の処理を省けます。外部の OCR・数式認識スクリプトと併用する場合は，キャッシュを区別するため `--model-id`（Python API では `model_id`）にツールのバージョンや識別子を併せて指定します。
 
+0.4.0 では，入力と設定に加え，抽出に使うソースと読み込んだ拡張のハッシュも照合します。従来のキャッシュはそのまま残り，初回に再抽出します。診断の有無も区別します。ハッシュはプロセス内で再利用するため，コードの更新後は Python を起動し直してください。
+
 ### 問題のあるページを Docling で再解析する
 
 `python -m pip install ".[review]"` とローカルモデルを用意した環境では，`--review docling` を指定できます。警告が出たページや表が崩れたページをオフラインの Docling で再解析し，JSON の `review_text` に追加します（`json` または `bundle` 形式）。
@@ -138,6 +164,15 @@ paperextract paper.pdf --companion paper.xml --format bundle -o checked
 
 ## 精度の検証
 
+[架空の PDF と正解](tools/accuracy_cases.py)を使い，調整用 4 ページ，評価用 6 ページ，過去の誤りを再現する 4 ページを別々に検査します。`layout` を導入してリポジトリ直下で実行してください。
+
+```bash
+uv run --locked --extra layout python tools/check_accuracy.py
+uv run --locked --extra layout python tools/check_accuracy.py --set evaluation
+```
+
+`--set tuning` は調整用，`--set regression` は回帰試験用です。`--save examples` を付けると新しいフォルダに検査用 PDF が残ります。[採点処理](tools/check_accuracy.py)は，本文の脱落・重複・順序，引用先のページ・行・矩形，表の余分な行・空欄・見出し階層・セル位置，数式の文字列・式番号・矩形を照合します。相違があればページと項目を表示し，終了コード 1 を返します。[採点の検査](tests/test_accuracy.py)では，抽出後の数値や行順などを意図的に変え，誤りを検出できることを確認します。
+
 バージョン 0.2.0 で英語 86 本・日本語 4 本の公開 PDF（調整用を含む）を検査し，英語の出版社 XML と照合できた表 1,212 行のうち 1,210 行で正規化後の全セルが一致しました（余分な行と見出し階層は採点対象外）。
 
 ## 開発テスト
@@ -152,9 +187,9 @@ paperextract paper.pdf --companion paper.xml --format bundle -o checked
 - **字形と段落**　[glyphs.py](src/paperextract/glyphs.py) は原本を残して記号を補正します。和文などの段落の組み直しは [prose.py](src/paperextract/prose.py) にあります。
 - **数式領域と OCR**　`page.formulas` の矩形と認識に渡す PNG は [formulas.py](src/paperextract/formulas.py)，スキャンの文字認識と行座標は [scans.py](src/paperextract/scans.py) が扱います。外部スクリプトの結果に行座標は付きません。
 - **別資料との照合**　[companions.py](src/paperextract/companions.py) は抽出結果に XML などの補足情報を加えます。[review.py](src/paperextract/review.py) は指定時だけ Docling で問題のあるページを再確認します。
-- **保存**　[cache.py](src/paperextract/cache.py) は PDF の抽出結果だけを保存します。入力のハッシュ，`engine_id()` の版，`extract` の `options` が同じなら，抽出規則を編集しても古い結果を返します。開発中は `cache_dir` を省くか新しいフォルダを指定します。新しい抽出条件は `options` にも加えます。出力が変わる版では [`__version__`](src/paperextract/__init__.py) と [配布版](pyproject.toml) をそろえて更新し，`uv lock` で更新した `uv.lock` も一緒にコミットします。
+- **保存**　[cache.py](src/paperextract/cache.py) の `RULE_INPUTS` は，記号補正・読み順・数式・表などの処理別にファイルを列挙します。どれかが変わると PDF 全体を再抽出します。ソースを取得できない場合はキャッシュを使いません。新しい抽出条件は `engine.extract` の `options` に加えます。[検査](tests/test_cache_rules.py)では分類漏れを調べ，同じバージョンのまま上付きの規則だけを変えて再抽出を確認します。リリース時は [`__version__`](src/paperextract/__init__.py) と [配布設定](pyproject.toml) をそろえ，`uv lock` で `uv.lock` も更新します。
 
-段落読み取りの `READING_API` は1です。`reading_order.py`，`paper_math.py`，`formula_layout.py` の正本はこのリポジトリです。Library はこの3ファイルを同じコミットから同梱し，単独でも読み取ります。正本側から Library を読み込む依存はありません。行の形や引数を変えるときは，既存の呼び出し元で本文，行グループ，目次番号がそろうかを確認します。
+段落読み取りの `READING_API` は 1 です。Library に取り込む際は，このリポジトリの同一コミットから `reading_order.py`，`paper_math.py`，`formula_layout.py` をまとめてコピーします。`combine_limits` と `reconstruct` の新しいキーワード引数 `on_merge` は省略できます。[単独動作の検査](tests/test_reader_bundle.py)では，3 ファイルだけを取り出し，従来の呼び出しで本文・行グループ・目次番号・数式を確認します。
 
 ### 新しい環境での全件検査
 
@@ -166,7 +201,7 @@ uv run --locked --python 3.11 --extra layout --extra scan python tools/check.py 
 
 検証環境は Windows x64，Python 3.11.9，uv 0.11.7，Rust 1.100.1，maturin 1.17.1，PyMuPDF と PyMuPDF4LLM 2.3 です。`--native` では `uv`，`uvx`，Rust の `cargo` と `rustfmt`，リンカーを使います。`PATH` にない場合は `CARGO_HOME` に Cargo のホーム，`PAPEREXTRACT_TOOLCHAIN_BIN` にリンカーのあるフォルダを指定します。検査時は `CARGO_HOME` 直下の `bin` と後者を検索パスに加えます。必要なパッケージと Cargo の依存関係が保存済みなら，`uv run` と `tools/check.py` の両方に `--offline` を付けられます。
 
-- Rust を使わない場合は `--native` を外します。最初の Python 検査では常に拡張を無効にし，Rust 専用の検査4件をスキップします。
+- Rust を使わない場合は `--native` を外します。最初の Python 検査では常に拡張を無効にし，Rust が必要な検査をスキップします。`--native` を付けると，ビルドした拡張で同じ検査を行い，架空 PDF の抽出結果と補正範囲を Python 単独時と照合します。
 - `scan` の Windows OCR 検査には Windows，Python 3.11 と対応する言語パックが必要です。利用できない場合はスキップ理由が表示されます。表の `layout` は全件検査に必要です。
 - Rust に絞るときは，環境を用意した後に `uv run --no-sync python tools/check_native.py` を実行します。拡張を開発環境に常設する場合は `uv pip install ./native` の後に `uv run --no-sync pytest -q -rs` で確認できます。
 

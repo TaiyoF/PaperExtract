@@ -129,7 +129,7 @@ def column_times(repeat):
         ]
 
         def run(backend, rows=rows, guides=guides):
-            columns = backend.Columns(guides, 8) if backend else None
+            columns = (backend.GuideIndex if backend else _spatial.PythonGuideIndex)(guides)
             return tuple(grid._assign(row, guides, 8, columns) for row in rows)
 
         results.append(

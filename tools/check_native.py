@@ -88,7 +88,12 @@ def check(env, *, full):
         targets = (
             ["tests"]
             if full
-            else ["tests/test_acceleration.py", "tests/test_grid.py", "tests/test_formula_restoration.py"]
+            else [
+                "tests/test_acceleration.py",
+                "tests/test_geometry.py",
+                "tests/test_grid.py",
+                "tests/test_formula_restoration.py",
+            ]
         )
         run(sys.executable, "-IB", "-X", "utf8", "-c", CHECK, stage, *targets, cwd=ROOT)
 

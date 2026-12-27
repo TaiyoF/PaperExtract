@@ -11,18 +11,19 @@ from .reading_order import FLAGS
 EQUATION_TAG = re.compile(r"[(（](\d+(?:\.\d+)*)[)）]$")
 
 
-def reconstruct(page, rows, em, *, display_rows, row_index=None):
+def reconstruct(page, rows, em, *, display_rows, row_index=None, on_merge=None):
     """Combine nearby marks, using the supplied traversal for displayed math.
 
     The line objects belong to the calling reader. A page without formula marks
     returns the original list so paragraph assembly can reuse its column layout.
     For each first line, display_rows supplies a fresh iterable in vertical order,
     including earlier lines at the same height. Scanning stops below the display.
+    An optional on_merge(result, inputs, rule) observes each reconstructed line.
     """
     math = [line for line in rows if line.math]
     if not math:
         return rows
-    formulas = _Formulas(page, rows, math, em)
+    formulas = _Formulas(page, rows, math, em, on_merge)
     # Displays are built from the lines that inline expressions leave unused.
     restored = formulas.inline(row_index)
     restored.update(formulas.displays(display_rows))
@@ -60,7 +61,7 @@ class _Fraction(NamedTuple):
 class _Formulas:
     """Share the fraction pairs and consumed line identities across both passes on a page."""
 
-    def __init__(self, page, rows, math, em):
+    def __init__(self, page, rows, math, em, on_merge=None):
         self.page, self.rows, self.em = page, rows, em
         self.math = math
         self.texts, self.numbers = [], {}
@@ -71,6 +72,7 @@ class _Formulas:
                 self.numbers[id(line)] = line
         self.fractions = self._fractions() if len(self.math) > 1 else {}
         self.used = set()
+        self.on_merge = on_merge
 
     def _fractions(self):
         """Pair the formulas around each fraction bar. The numerator's id is the key."""
@@ -172,11 +174,12 @@ class _Formulas:
             extra = [l for l in level if right - 0.1 * em <= l.x <= right + em and l.right > right]
             for l in extra:
                 (nearby if l.math else fragments).append(l)
-        expressions = [(l.x, self._expression(l, nearby)) for l in nearby]
+        attached = [] if self.on_merge is not None else None
+        expressions = [(l.x, self._expression(l, nearby, attached)) for l in nearby]
         pieces = expressions + [piece for l in fragments for piece in self._pieces(l, host, nearby)]
         text = ("" if CJK.search(host.text) else " ").join(t for _, t in sorted(pieces))
         self.used.update(map(id, fragments + nearby))
-        return replace(
+        result = replace(
             host,
             x=left,
             right=right,
@@ -186,8 +189,11 @@ class _Formulas:
             ranges=(),
             cmex_display=any(l.cmex_display for l in (host, *nearby)),
         )
+        if self.on_merge is not None:
+            self.on_merge(result, fragments + nearby + attached, "inline-formula")
+        return result
 
-    def _expression(self, line, nearby):
+    def _expression(self, line, nearby, attached):
         """Attach the limit or denominator painted apart from an inline expression."""
         em = self.em
         if line.text in ("∑", "∏", "∫"):
@@ -200,10 +206,14 @@ class _Formulas:
                     and l not in nearby
                 ):
                     self.used.add(id(l))
+                    if attached is not None:
+                        attached.append(l)
                     return line.text + "_" + l.text
         rule = self.fractions.get(id(line))
         if rule and id(rule.bottom) not in self.used:
             self.used.add(id(rule.bottom))
+            if attached is not None:
+                attached.append(rule.bottom)
             return fraction_text(line.text, rule.bottom.text)
         return line.text
 
@@ -256,23 +266,27 @@ class _Formulas:
             len(group) != 2 or any(x < rule.x - 2 or right > rule.right + 2 for rule in rules)
         )
         joined = {}
+        attached = [] if self.on_merge is not None else None
         for rule in rules:
             extra = denominator_parts(self.rows, self.used, rule.top, rule.bottom, rule.x, rule.right)
             if extra:
                 joined[id(rule.top)], parts = extra
                 self.used.update(map(id, parts))
+                if attached is not None:
+                    attached.extend(p for p in parts if p is not rule.bottom)
                 bottom = max(bottom, *(p.bottom for p in parts))
         number = self._number(group, right, bottom, results)
         group += number
         self.used.update(map(id, group))
         # The number beside a fraction takes the place of one printed with its result.
         tags = [m[1] for l in results + number if rules and (m := EQUATION_TAG.search(l.text))]
-        return replace(
+        ordered = sorted(group, key=lambda l: l.x)
+        result = replace(
             first,
             x=x,
             right=max(right, *(l.right for l in group)),
             bottom=max(bottom, *(l.bottom for l in group)),
-            text=self._display_text(group, rules, joined),
+            text=self._display_text(ordered, rules, joined),
             equation=True,
             printed=printed,
             standalone_fraction=standalone and not printed,
@@ -281,6 +295,9 @@ class _Formulas:
             ranges=(),
             cmex_display=any(l.cmex_display for l in group),
         )
+        if self.on_merge is not None:
+            self.on_merge(result, ordered + attached, "display-formula")
+        return result
 
     def _stack(self, first, rest):
         """Collect the lines of a display and the area they cover with their fraction rules."""
@@ -367,7 +384,7 @@ class _Formulas:
         denominators = {id(rule.bottom) for rule in rules}
         terms = []
         previous = None
-        for l in sorted(group, key=lambda l: l.x):
+        for l in group:
             if id(l) in denominators:
                 continue
             term = l.text

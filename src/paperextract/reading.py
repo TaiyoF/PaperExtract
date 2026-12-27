@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import dataclass
+from functools import partial
 
 from ._spatial import row_index
 from .formula_layout import reconstruct
@@ -91,7 +92,7 @@ class Line:
     cmex_display: bool = False
 
 
-def lines(page, heads, *, margin_blocks=None, data=None):
+def lines(page, heads, *, margin_blocks=None, data=None, trace=None):
     if data is None:
         data = page.get_text("dict", flags=FLAGS)
     flipped = page.rotation == 180
@@ -151,10 +152,12 @@ def lines(page, heads, *, margin_blocks=None, data=None):
             if math:
                 text = " ".join(math_text(spans).split())
                 text = re.sub(r"/\s*∈", "∉", text)
+            rule = "math-text" if math else "reading"
             ranges = ()
             extended = any(s["font"].rsplit("+", 1)[-1] == "txexs" for s in spans)
             if extended or TRUNCATED.search(text) and any(NEW_TX.search(s["font"]) for s in spans):
                 text, ranges = tx_line(spans)
+                rule = "tx-math"
             elif (
                 not math
                 and not cmex_display
@@ -169,6 +172,7 @@ def lines(page, heads, *, margin_blocks=None, data=None):
                 )
             ):
                 text, ranges = inline_math_line(spans, has_bracket_pair)
+                rule = "inline-math"
             style = main["flags"] & 18
             if re.search(r"(?:-W[6-9]|Bold)$", main["font"]):
                 style |= 16
@@ -193,6 +197,8 @@ def lines(page, heads, *, margin_blocks=None, data=None):
                     cmex_display=cmex_display,
                 )
             )
+            if trace is not None:
+                trace.line(group[-1], rule)
         # The reader API preserves offsets using running heads. Evidence
         # extraction supplies exact block IDs after checking changing numbers.
         if margin_blocks is not None:
@@ -214,9 +220,9 @@ def _display_rows(ordered):
         yield first, (ordered[i] for i in range(start, len(ordered)))
 
 
-def restore_formulas(page, rows, em):
+def restore_formulas(page, rows, em, *, on_merge=None):
     """Restore separately painted formulas before detecting page columns."""
-    return reconstruct(page, rows, em, display_rows=_display_rows, row_index=row_index)
+    return reconstruct(page, rows, em, display_rows=_display_rows, row_index=row_index, on_merge=on_merge)
 
 
 def paragraphs(page, heads, groups=None, toc=None, *, margin_blocks=None):
@@ -225,11 +231,13 @@ def paragraphs(page, heads, groups=None, toc=None, *, margin_blocks=None):
     )
 
 
-def paragraphs_from_lines(page, source_lines, groups=None, toc=None, *, margin_blocks=None):
-    rows = combine_limits(source_lines)
+def paragraphs_from_lines(page, source_lines, groups=None, toc=None, *, margin_blocks=None, trace=None):
+    on_merge = trace.merge if trace is not None else None
+    rows = combine_limits(source_lines, on_merge=on_merge)
     if not rows and margin_blocks is not None:
         return ""
     if not rows:
         # A slide or scan may contain nothing but a number or running title.
         return page.get_text("text", flags=FLAGS).strip()
-    return assemble_paragraphs(page, rows, groups, toc, restore_formulas)
+    restore = partial(restore_formulas, on_merge=on_merge) if on_merge is not None else restore_formulas
+    return assemble_paragraphs(page, rows, groups, toc, restore)

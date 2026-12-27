@@ -13,7 +13,7 @@ from statistics import median
 
 import pymupdf as pdf
 
-from ._spatial import accelerator
+from ._spatial import PythonGuideIndex, guide_distance, guide_index
 from .reading import COMPOUND
 
 
@@ -131,7 +131,7 @@ def _columns(rows, em):
 
 
 def _distance(p, g):
-    return min(abs(p.left - g[0]), abs(p.center - g[1]), abs(p.right - g[2]))
+    return guide_distance(p.left, p.center, p.right, g)
 
 
 def _numeric_columns(rows, em, transform, display):
@@ -232,32 +232,37 @@ def _split(piece, guides, transform, display, em):
     return result
 
 
-def _assign(row, guides, em, columns=None):
-    """Map a sparse row without shifting later values across empty cells."""
-    if columns is not None:
-        slots = columns.assign([(item.left, item.right) for item in row])
-        return None if slots is None else dict(zip(slots, row, strict=True))
-    cells = {}
+def _select_columns(candidates, em):
+    """Apply sparse-row tolerance, ordering, and ambiguity rules to nearest guides."""
+    slots = []
     last = -1
-    for item in row:
-        rank = sorted((_distance(item, g), i) for i, g in enumerate(guides))
-        distance, col = rank[0]
+    for candidate in candidates:
+        if candidate is None:
+            return None
+        col, distance, second = candidate
         if (
             distance > 1.55 * em
             or col <= last
-            or (len(rank) > 1 and rank[1][0] - distance < em * 0.12 and distance > em * 0.3)
+            or (second is not None and second - distance < em * 0.12 and distance > em * 0.3)
         ):
             return None
-        cells[col] = item
+        slots.append(col)
         last = col
-    return cells
+    return slots
+
+
+def _assign(row, guides, em, columns=None):
+    """Map a sparse row without shifting later values across empty cells."""
+    spans = [(item.left, item.right) for item in row]
+    index = columns if columns is not None else PythonGuideIndex(guides)
+    slots = _select_columns(index.nearest(spans), em)
+    return None if slots is None else dict(zip(slots, row, strict=True))
 
 
 def _fold_rows(lines, guides, em, transform, display):
     if not guides:
         return lines
-    backend = accelerator()
-    columns = backend.Columns(guides, em) if backend is not None else None
+    columns = guide_index(guides)
     data = []
     for line in lines:
         if len(line) < len(guides):

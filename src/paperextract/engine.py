@@ -21,6 +21,7 @@ from .tables import _EXPONENTS, CAPTION, repeated_columns, select_tables
 
 _KANA = re.compile(r"[\u3041-\u3096\u30a1-\u30fa]")
 _MATH_LINE = re.compile(r"(?m)^[^\n]{0,90}[=＝][^\n]{0,90}[（(]\d{1,3}[)）]\s*$")
+_STACKED = re.compile(r"η²\s*p(?=\s*[=<>≤≥])")
 
 
 def _installed(dist):
@@ -122,9 +123,8 @@ def _stats_order(text, details=None, *, stacked=None):
     if "η²" not in text or (stacked is None and details is None):
         return text
     found = _stacked_count(details) if stacked is None else stacked
-    pattern = r"η²\s*p(?=\s*[=<>≤≥])"
-    if found and len(re.findall(pattern, text)) == found:
-        return re.sub(pattern, "ηₚ²", text)
+    if found and len(_STACKED.findall(text)) == found:
+        return _STACKED.sub("ηₚ²", text)
     return text
 
 
@@ -182,7 +182,7 @@ def _native_page(page, original):
     return _NativePage(result, body, stacked)
 
 
-def _extract_pages(doc, original, profile):
+def _extract_pages(doc, original, profile, *, trace=False):
     """Count recurring margins while parsing the native text once per page.
 
     Only the output blocks and their body text survive the first pass.
@@ -201,6 +201,9 @@ def _extract_pages(doc, original, profile):
                 chars += len(b["text"])
                 kana += len(_KANA.findall(b["text"]))
     use_reader = profile == "reading" or (profile == "auto" and kana >= 3 and kana * 50 >= chars)
+    if trace:
+        from .trace import PageTrace
+
     pages = []
     for item, body, stacked in pending:
         kept = []
@@ -210,13 +213,18 @@ def _extract_pages(doc, original, profile):
             )
             if not block["margin"]:
                 kept.append(text)
+        audit = PageTrace() if trace else None
         text = _stats_order("".join(kept), stacked=stacked)
-        _finish_page(doc, item, text, use_reader and (profile == "reading" or _KANA.search(item.raw_text)))
+        reader = use_reader and (profile == "reading" or _KANA.search(item.raw_text))
+        _finish_page(doc, item, text, reader, audit)
+        if audit is not None:
+            source = original[item.number - 1] if doc is not original else None
+            audit.finish(item, body, source, text, _STACKED)
         pages.append(item)
     return pages
 
 
-def _finish_page(doc, item, text, reflow_text):
+def _finish_page(doc, item, text, reflow_text, trace=None):
     warnings, source = item.warnings, item.raw_text
     if not text.strip() and source.strip():
         # Leave the body empty but retain the page and its raw blocks in the evidence.
@@ -224,7 +232,7 @@ def _finish_page(doc, item, text, reflow_text):
     if reflow_text:
         try:
             omitted = {b["number"] for b in item.blocks if b["margin"]}
-            value, kind = reflow(doc[item.number - 1], omitted)
+            value, kind = reflow(doc[item.number - 1], omitted, trace=trace)
             if value.strip():
                 text = re.sub(r"\n{3,}", "\n\n", _plain(value)).strip()
                 item.method = kind
@@ -334,11 +342,14 @@ def extract(
     scan_ocr: str = "off",
     scan_recognizer: Recognizer | None = None,
     companions: tuple[Path | str, ...] = (),
+    trace: bool = False,
 ) -> Document:
     """Read a local PDF. Opt into table/formula detection or a local OCR callback.
 
     Do not share a PyMuPDF document across threads. For parallel work use separate
     processes. Both recognition callbacks receive PNG bytes and return text.
+    With trace=True, each text block records its original text and source/output
+    spans. Offsets count Unicode code points within the block and page respectively.
     """
     if profile not in ("auto", "reading", "native"):
         raise ValueError("profile must be auto, reading or native")
@@ -368,6 +379,8 @@ def extract(
         "model_id": model_id,
         "scan_ocr": "custom" if scan_recognizer is not None else scan_ocr,
     }
+    if trace:
+        options["trace"] = True
     engine = engine_id()
     if scan_ocr != "off":
         engine["scan_ocr"] = _installed("winrt-Windows.Media.Ocr")
@@ -392,7 +405,7 @@ def extract(
                 corrected, changes, warnings = corrected_bytes(scratch)
             if corrected:
                 doc = stack.enter_context(pdf.open(stream=corrected, filetype="pdf"))
-        pages = _extract_pages(doc, original, profile)
+        pages = _extract_pages(doc, original, profile, trace=trace)
         fill_scans(doc, pages, scan_ocr, scan_recognizer)
         _layout(doc, pages, tables, formulas, recognizer)
     result = Document(digest, engine, options, pages, changes, warnings)
