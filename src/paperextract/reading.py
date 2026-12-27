@@ -2,6 +2,8 @@
 
 import re
 from dataclasses import dataclass, replace
+from functools import cached_property
+from typing import NamedTuple
 
 from ._spatial import row_index
 from .paper_math import (
@@ -65,6 +67,7 @@ from .reading_order import (  # noqa: F401 - preserve existing imports from read
 )
 
 NUMBER = re.compile(r"[-–—]?\s*\d{1,5}\s*[-–—]?")
+EQUATION_TAG = re.compile(r"[(（](\d+(?:\.\d+)*)[)）]$")
 
 
 @dataclass
@@ -206,294 +209,361 @@ def lines(page, heads, *, margin_blocks=None, data=None):
 
 def restore_formulas(page, rows, em):
     """Restore separately painted formulas before detecting page columns."""
-    formulas = [l for l in rows if l.math]
-    if not formulas:
+    math = [line for line in rows if line.math]
+    if not math:
         return rows
-    prose = [
-        l
-        for l in rows
-        if not l.math
-        and not EQUATION_NO.match(l.text)
-        and (CJK.search(l.text) or re.search(r"[A-Za-z]{3}", l.text))
-    ]
-    used = set()
-    replacements = {}
-    chars = None
-    # A fraction bar is stronger evidence than the text order, especially where
-    # a denominator and the next inline expression share a PDF text block.
-    bars = []
-    if len(formulas) > 1:
-        bars = [
-            r
-            for path in page.get_cdrawings()
-            if (r := path["rect"])[3] - r[1] < em * 0.12 and em * 0.3 < r[2] - r[0] < em * 14
-        ]
-    fractions = {}
-    fraction_rules = {}
-    for x, y, right, _ in bars:
-        top = next(
-            (
+    formulas = _Formulas(page, rows, math, em)
+    # Displays are built from the lines that inline expressions leave unused.
+    restored = formulas.inline()
+    restored.update(formulas.displays())
+    return [restored.get(id(l), l) for l in rows if id(l) not in formulas.used or id(l) in restored]
+
+
+def _middle(line):
+    return (line.y + line.bottom) / 2
+
+
+def _within(line, start, end, gap=0):
+    return start - gap <= line.x and line.right <= end + gap
+
+
+def _overlaps(x, right, start, end, gap):
+    return start - gap <= right and x <= end + gap
+
+
+class _Fraction(NamedTuple):
+    """Two formulas and the extent and height of the rule painted between them."""
+
+    top: Line
+    bottom: Line
+    x: float
+    right: float
+    y: float
+
+    def offset(self, line):
+        return abs(_middle(line) - self.y)
+
+    def leads_to(self, line, em):
+        return self.right - 1 <= line.x <= self.right + 1.5 * em
+
+
+class _Formulas:
+    """Share the fraction pairs and consumed line identities across both passes on a page."""
+
+    def __init__(self, page, rows, math, em):
+        self.page, self.rows, self.em = page, rows, em
+        self.math = math
+        self.texts, self.numbers = [], {}
+        for line in rows:
+            if not line.math:
+                self.texts.append(line)
+            if EQUATION_NO.match(line.text):
+                self.numbers[id(line)] = line
+        self.fractions = self._fractions() if len(self.math) > 1 else {}
+        self.used = set()
+
+    def _fractions(self):
+        """Pair the formulas around each fraction bar. The numerator's id is the key."""
+        # A fraction bar is stronger evidence than the text order, especially where
+        # a denominator and the next inline expression share a PDF text block.
+        em = self.em
+        fractions = {}
+        for path in self.page.get_cdrawings():
+            x, y, right, end = path["rect"]
+            if not (end - y < em * 0.12 and em * 0.3 < right - x < em * 14):
+                continue
+            tops = (
                 f
-                for f in formulas
+                for f in self.math
                 if (
                     f.x < x + em * 0.4
                     and abs(f.right - right) < em * 0.5
-                    or x <= f.x
-                    and f.right <= right
+                    or _within(f, x, right)
                     and abs(f.x + f.right - x - right) < em * 0.5
                 )
                 and f.y < y
                 and abs(f.bottom - y) < em * 0.9
-            ),
-            None,
-        )
-        bottom = next(
-            (
+            )
+            top = next(tops, None)
+            bottoms = (
                 f
-                for f in formulas
+                for f in self.math
                 if f is not top
-                and x - em * 0.25 <= f.x
-                and f.right <= right + em * 0.25
+                and _within(f, x, right, em * 0.25)
                 and abs(f.y - y) < em * 0.45
                 and f.bottom > y + em * 0.5
-            ),
-            None,
-        )
-        if top and bottom and "=" not in bottom.text:
-            fractions[id(top)] = bottom
-            fraction_rules[id(top)] = (x, right, y)
-    # All four inline searches lie within the same open band. Index only
-    # when repeated full scans would cost more than building the index.
-    index = row_index(rows) if len(prose) * len(formulas) >= 1024 else None
-    radius = 0.46 * em
-    for host in prose:
-        if id(host) in used:
-            continue
-        center = (host.y + host.bottom) / 2
-        # When most lines overlap vertically (e.g. rotated text), a full
-        # scan is cheaper than sorting a large candidate list for every host.
-        positions = index.band(center, radius, len(rows) // 2) if index is not None else None
-        if positions is None:
-            band, candidates = rows, formulas
-        else:
-            band = [rows[i] for i in positions]
-            candidates = [l for l in band if l.math]
-        nearby = [
+            )
+            bottom = next(bottoms, None)
+            if top and bottom and "=" not in bottom.text:
+                fractions[id(top)] = _Fraction(top, bottom, x, right, y)
+        return fractions
+
+    def _unused(self, lines):
+        # Stay lazy. Callers may use a line up while they are still reading the rest.
+        return (l for l in lines if id(l) not in self.used)
+
+    def _level(self, lines, y, reach):
+        return [l for l in self._unused(lines) if abs(_middle(l) - y) < reach]
+
+    def inline(self):
+        """Put formulas back into the prose lines on which they are printed."""
+        em = self.em
+        prose = [
             l
-            for l in candidates
-            if id(l) not in used
-            and abs((l.y + l.bottom) / 2 - center) < radius
-            and host.x - 1.5 * em <= l.right
-            and l.x <= host.right + 1.5 * em
-            and (CJK.search(host.text) or l.x >= host.right - 1 or l.right <= host.x + 1)
+            for l in self.texts
+            if id(l) not in self.numbers and (CJK.search(l.text) or re.search(r"[A-Za-z]{3}", l.text))
         ]
-        if not nearby:
-            continue
+        # Every inline search lies within the same open band. Index only
+        # when repeated full scans would cost more than building the index.
+        index = row_index(self.rows) if len(prose) * len(self.math) >= 1024 else None
+        restored = {}
+        for host in self._unused(prose):
+            center = _middle(host)
+            # When most lines overlap vertically (e.g. rotated text), a full
+            # scan is cheaper than sorting a large candidate list for every host.
+            positions = index.band(center, 0.46 * em, len(self.rows) // 2) if index is not None else None
+            if positions is None:
+                band, math = self.rows, self.math
+            else:
+                band = [self.rows[i] for i in positions]
+                math = [l for l in band if l.math]
+            math = self._level(math, center, 0.46 * em)
+            nearby = [
+                l
+                for l in math
+                if _overlaps(l.x, l.right, host.x, host.right, 1.5 * em)
+                and (l.x >= host.right - 1 or l.right <= host.x + 1 or CJK.search(host.text))
+            ]
+            if nearby:
+                restored[id(host)] = self._join(host, nearby, math, band)
+        return restored
+
+    def _join(self, host, nearby, math, band):
+        """Join the host, the nearby formulas and whatever continues the same line."""
+        em = self.em
         left = min(host.x, *(l.x for l in nearby))
         right = max(host.right, *(l.right for l in nearby))
+        center = _middle(host)
+        level = self._level(band, center, 0.42 * em)
         fragments = [
             l
-            for l in band
-            if not l.math
-            and id(l) not in used
-            and abs((l.y + l.bottom) / 2 - center) < 0.3 * em
-            and left - em <= l.right
-            and l.x <= right + em
+            for l in level
+            if not l.math and abs(_middle(l) - center) < 0.3 * em and _overlaps(l.x, l.right, left, right, em)
         ]
         # A second expression can follow a very short fragment such as a comma.
-        nearby.extend(
-            l
-            for l in candidates
-            if l not in nearby
-            and id(l) not in used
-            and abs((l.y + l.bottom) / 2 - center) < radius
-            and any(f.x <= l.x <= f.right for f in fragments)
-        )
-        while True:
+        nearby.extend(l for l in math if l not in nearby and any(f.x <= l.x <= f.right for f in fragments))
+        extra = nearby
+        while extra:
             right = max(l.right for l in fragments + nearby)
-            extra = [
-                l
-                for l in band
-                if id(l) not in used
-                and right - 0.1 * em <= l.x <= right + em
-                and l.right > right
-                and abs((l.y + l.bottom) / 2 - center) < 0.42 * em
-            ]
-            if not extra:
-                break
+            extra = [l for l in level if right - 0.1 * em <= l.x <= right + em and l.right > right]
             for l in extra:
                 (nearby if l.math else fragments).append(l)
-        pieces = []
-        for l in nearby:
-            if l.text in ("∑", "∏", "∫"):
-                limit = next(
-                    (
-                        other
-                        for other in formulas
-                        if id(other) not in used
-                        and other not in nearby
-                        and other.size < l.size * 0.88
-                        and l.x - em * 0.2 <= other.x <= l.right
-                        and abs(other.y - l.bottom) < em * 0.65
-                        and other.text.isalnum()
-                    ),
-                    None,
-                )
-                if limit:
-                    pieces.append((l.x, l.text + "_" + limit.text))
-                    used.add(id(limit))
-                    continue
-            den = fractions.get(id(l))
-            if den and id(den) not in used:
-                used.add(id(den))
-                pieces.append((l.x, fraction_text(l.text, den.text)))
-            else:
-                pieces.append((l.x, l.text))
-        for l in fragments:
-            if CJK.search(l.text) and any(l.x < f.x < l.right for f in nearby):
-                if chars is None:
-                    chars = {
-                        (b["number"], i): [c for s in line["spans"] for c in s["chars"]]
-                        for b in page.get_text("rawdict", flags=FLAGS)["blocks"]
-                        for i, line in enumerate(b.get("lines", ()))
-                    }
-                pieces.extend((c["bbox"][0], c["c"]) for c in chars[l.block, l.index])
-            elif l.text.isdigit() and l.size < em * 0.8 and l.bottom < host.bottom - em * 0.15:
-                pieces.append((l.x, l.text.translate(SUPERSCRIPT)))
-            else:
-                pieces.append((l.x, l.text))
+        expressions = [(l.x, self._expression(l, nearby)) for l in nearby]
+        pieces = expressions + [piece for l in fragments for piece in self._pieces(l, host, nearby)]
         text = ("" if CJK.search(host.text) else " ").join(t for _, t in sorted(pieces))
-        text = re.sub(r"(?<=[ぁ-鿿]) +| +(?=[ぁ-鿿])", "", text)
-        used.update(map(id, fragments + nearby))
-        expressions = tuple(t for _, t in sorted(pieces[: len(nearby)]))
-        replacements[id(host)] = replace(
+        self.used.update(map(id, fragments + nearby))
+        return replace(
             host,
             x=left,
             right=right,
-            text=text,
+            text=re.sub(r"(?<=[ぁ-鿿]) +| +(?=[ぁ-鿿])", "", text),
             math=True,
-            expressions=expressions,
+            expressions=tuple(t for _, t in sorted(expressions)),
             ranges=(),
-            cmex_display=host.cmex_display or any(l.cmex_display for l in nearby),
+            cmex_display=any(l.cmex_display for l in (host, *nearby)),
         )
 
-    # Keep limits, denominators and equation numbers together as a single display.
-    def horizontal(line):
-        rule = fraction_rules.get(id(line))
-        return (min(line.x, rule[0]), max(line.right, rule[1])) if rule else (line.x, line.right)
+    def _expression(self, line, nearby):
+        """Attach the limit or denominator painted apart from an inline expression."""
+        em = self.em
+        if line.text in ("∑", "∏", "∫"):
+            for l in self._unused(self.math):
+                if (
+                    l.size < line.size * 0.88
+                    and line.x - em * 0.2 <= l.x <= line.right
+                    and abs(l.y - line.bottom) < em * 0.65
+                    and l.text.isalnum()
+                    and l not in nearby
+                ):
+                    self.used.add(id(l))
+                    return line.text + "_" + l.text
+        rule = self.fractions.get(id(line))
+        if rule and id(rule.bottom) not in self.used:
+            self.used.add(id(rule.bottom))
+            return fraction_text(line.text, rule.bottom.text)
+        return line.text
 
-    rest = sorted([l for l in formulas if id(l) not in used], key=lambda l: l.y)
-    tags = [l for l in rows if EQUATION_NO.match(l.text)] if rest else []
-    start = 0
-    for position, first in enumerate(rest):
-        # Earlier items at exactly the same height are still eligible.
-        if position and first.y > rest[position - 1].y:
-            start = position
-        if id(first) in used:
-            continue
+    def _pieces(self, line, host, nearby):
+        """Position a text fragment, by character where an expression falls inside it."""
+        em = self.em
+        if CJK.search(line.text) and any(line.x < f.x < line.right for f in nearby):
+            return [(c["bbox"][0], c["c"]) for c in self._characters[line.block, line.index]]
+        if line.text.isdigit() and line.size < em * 0.8 and line.bottom < host.bottom - em * 0.15:
+            return [(line.x, line.text.translate(SUPERSCRIPT))]
+        return [(line.x, line.text)]
+
+    @cached_property
+    def _characters(self):
+        return {
+            (b["number"], i): [c for s in line["spans"] for c in s["chars"]]
+            for b in self.page.get_text("rawdict", flags=FLAGS)["blocks"]
+            for i, line in enumerate(b.get("lines", ()))
+        }
+
+    def displays(self):
+        """Keep limits, denominators and equation numbers together as a single display."""
+        rest = sorted(self._unused(self.math), key=lambda l: l.y)
+        restored = {}
+        start = 0
+        for position, first in enumerate(rest):
+            # Earlier items at exactly the same height are still eligible.
+            if position and first.y > rest[position - 1].y:
+                start = position
+            if id(first) in self.used:
+                continue
+            display = self._display(first, (rest[i] for i in range(start, len(rest))))
+            if display:
+                restored[id(first)] = display
+        return restored
+
+    def _display(self, first, rest):
+        """Build the display that starts with this line unless it is a lone symbol."""
+        group, x, right, bottom = self._stack(first, rest)
+        rules = [r for l in group if (r := self.fractions.get(id(l))) and r.bottom in group]
+        results = self._add_terms(group, rules)
+        linked = (
+            len(rules) > 1
+            and sum(any(self._connects(l, rule, rules) for l in group) for rule in rules) == len(rules) - 1
+        )
+        standalone = not linked and not any(OPERATOR.search(l.text) for l in group)
+        if standalone and not rules:
+            return None
+        x = min(x, *(l.x for l in group))
+        right = max(right, *(l.right for l in group))
+        # The fraction rule belongs to the pair even with a left-hand side,
+        # an equation number or a separately painted result on its baseline.
+        printed = standalone and (
+            len(group) != 2 or any(x < rule.x - 2 or right > rule.right + 2 for rule in rules)
+        )
+        joined = {}
+        for rule in rules:
+            extra = denominator_parts(self.rows, self.used, rule.top, rule.bottom, rule.x, rule.right)
+            if extra:
+                joined[id(rule.top)], parts = extra
+                self.used.update(map(id, parts))
+                bottom = max(bottom, *(p.bottom for p in parts))
+        number = self._number(group, right, bottom, results)
+        group += number
+        self.used.update(map(id, group))
+        # The number beside a fraction takes the place of one printed with its result.
+        tags = [m[1] for l in results + number if rules and (m := EQUATION_TAG.search(l.text))]
+        return replace(
+            first,
+            x=x,
+            right=max(right, *(l.right for l in group)),
+            bottom=max(bottom, *(l.bottom for l in group)),
+            text=self._display_text(group, rules, joined),
+            equation=True,
+            printed=printed,
+            standalone_fraction=standalone and not printed,
+            equation_tag=tags[-1] if tags else "",
+            joined_denominators=tuple((*self.fractions[key][2:], text) for key, text in joined.items()),
+            ranges=(),
+            cmex_display=any(l.cmex_display for l in group),
+        )
+
+    def _stack(self, first, rest):
+        """Collect the lines of a display and the area they cover with their fraction rules."""
+
+        def edges(line):
+            rule = self.fractions.get(id(line), line)
+            return min(line.x, rule.x), max(line.right, rule.right)
+
+        em = self.em
         group = [first]
-        x, right = horizontal(first)
+        x, right = edges(first)
         bottom = first.bottom
-        for pos in range(start, len(rest)):
-            l = rest[pos]
-            if id(l) in used or l is first:
+        for l in self._unused(rest):
+            if l is first:
                 continue
             if l.y > bottom + 0.45 * em:
                 break
-            a, b = horizontal(l)
-            if a <= right + 2 * em and b >= x - 2 * em:
+            a, b = edges(l)
+            if _overlaps(a, b, x, right, 2 * em):
                 group.append(l)
-                x, right = min(x, a), max(right, b)
-                bottom = max(bottom, l.bottom)
-        tops = [l for l in group if id(l) in fractions and fractions[id(l)] in group]
-        denominator = {id(fractions[id(l)]) for l in tops}
+                x, right, bottom = min(x, a), max(right, b), max(bottom, l.bottom)
+        return group, x, right, bottom
+
+    def _add_terms(self, group, rules):
+        """Add body-font terms beside the fraction rules. Return those that print a result."""
         # Short operators and operands may use the body font. Only accept
         # neighbors aligned with a rule, never prose above or below the axis.
-        has_result = False
-        tag = ""
-
-        def connects(term, top, tops=tops):
-            _, end, axis = fraction_rules[id(top)]
-            return (
-                term.text in ("+", "-", "−", "×", "÷", "·", "=", "≈", "≤", "≥")
-                and abs((term.y + term.bottom) / 2 - axis) < 0.45 * em
-                and end - 1 <= term.x <= end + 1.5 * em
-                and any(
-                    term.right - 2 <= a <= term.right + 1.5 * em and abs(y - axis) < 0.3 * em
-                    for a, _, y in (fraction_rules[id(t)] for t in tops if t is not top)
-                )
-            )
-
-        for top in tops:
-            left, end, axis = fraction_rules[id(top)]
-            for term in rows:
-                if term.math or id(term) in used or abs((term.y + term.bottom) / 2 - axis) >= 0.45 * em:
+        em = self.em
+        results = []
+        for rule in rules:
+            for term in self._unused(self.texts):
+                if rule.offset(term) >= 0.45 * em:
                     continue
-                lhs = left - 1.5 * em <= term.right <= left + 1 and re.fullmatch(
-                    r"[A-Za-z](?:\([A-Za-z0-9, ]{1,12}\))?\s*[=≈]", term.text
+                lhs = rule.x - 1.5 * em <= term.right <= rule.x + 1 and (
+                    any(0 <= term.x - l.right < em and rule.offset(l) < 0.45 * em for l in group)
+                    if term.text in ("=", "≈")
+                    else re.fullmatch(r"[A-Za-z](?:\([A-Za-z0-9, ]{1,12}\))?\s*[=≈]", term.text)
                 )
-                if term.text in ("=", "≈") and left - 1.5 * em <= term.right <= left + 1:
-                    lhs = any(
-                        0 <= term.x - t.right < em and abs((t.y + t.bottom) / 2 - axis) < 0.45 * em
-                        for t in group
-                    )
-                rhs = end - 1 <= term.x <= end + 1.5 * em and RESULT.fullmatch(
-                    re.sub(r"^[A-Za-z]\s*", "", term.text)
-                )
-                if lhs or rhs or connects(term, top):
+                rhs = rule.leads_to(term, em) and RESULT.fullmatch(re.sub(r"^[A-Za-z]\s*", "", term.text))
+                if lhs or rhs or self._connects(term, rule, rules):
                     group.append(term)
-                    used.add(id(term))
-                    if rhs:
-                        has_result = True
-                        if match := re.search(r"\((\d+(?:\.\d+)*)\)$", term.text):
-                            tag = match[1]
-                    x, right = min(x, term.x), max(right, term.right)
-        linked = len(tops) > 1 and sum(any(connects(l, t) for l in group) for t in tops) == len(tops) - 1
-        standalone = not linked and not any(OPERATOR.search(l.text) for l in group)
-        if standalone and not denominator:
-            continue
-        printed = False
-        joined = {}
-        # The fraction rule belongs to the pair even with a left-hand side,
-        # an equation number or a separately painted result on its baseline.
-        for top in tops:
-            left, end, axis = fraction_rules[id(top)]
-            if standalone and (len(group) != 2 or x < left - 2 or right > end + 2):
-                printed = True
-            x, right = min(x, left), max(right, end)
-            extra = denominator_parts(rows, used, top, fractions[id(top)], left, end)
-            if extra:
-                joined[id(top)], parts = extra
-                used.update(map(id, parts))
-                bottom = max(bottom, *(p.bottom for p in parts))
-        for l in tags:
-            if (
-                id(l) not in used
-                and right - 2 <= l.x
-                and first.y - em * 0.3 <= l.y < bottom
-                and l.x - right < page.rect.width * 0.42
+                    self.used.add(id(term))
+                if rhs:
+                    results.append(term)
+        return results
+
+    def _connects(self, term, rule, rules):
+        """Check for an operator on this rule's axis that is followed by another rule."""
+        em = self.em
+        return (
+            term.text in ("+", "-", "−", "×", "÷", "·", "=", "≈", "≤", "≥")
+            and rule.offset(term) < 0.45 * em
+            and rule.leads_to(term, em)
+            and any(
+                term.right - 2 <= other.x <= term.right + 1.5 * em and abs(other.y - rule.y) < 0.3 * em
+                for other in rules
+                if other is not rule
+            )
+        )
+
+    def _number(self, group, right, bottom, results):
+        """List the equation number to the right of a display, if there is one."""
+        first = group[0]
+        for number in self._unused(self.numbers.values()):
+            if not (
+                right - 2 <= number.x
+                and first.y - self.em * 0.3 <= number.y < bottom
+                and number.x - right < self.page.rect.width * 0.42
             ):
-                # A shared number belongs after the last term on this row.
-                if has_result and any(
-                    right <= other.x < l.x and first.y <= (other.y + other.bottom) / 2 <= bottom
-                    for other in formulas
-                    if id(other) not in used and other not in group
-                ):
-                    continue
-                group.append(l)
-                if tops:
-                    tag = re.search(r"\d+(?:\.\d+)*", l.text)[0]
-                right = max(right, l.right)
-                break
-        used.update(map(id, group))
+                continue
+            # A shared number belongs after the last term on this row.
+            if results and any(
+                right <= line.x < number.x and first.y <= _middle(line) <= bottom
+                for line in self._unused(self.math)
+                if line not in group
+            ):
+                continue
+            return [number]
+        return []
+
+    def _display_text(self, group, rules, joined):
+        """Read a display from left to right with its denominators and limits in place."""
+        em = self.em
+        denominators = {id(rule.bottom) for rule in rules}
         terms = []
         previous = None
         for l in sorted(group, key=lambda l: l.x):
-            if id(l) in denominator:
+            if id(l) in denominators:
                 continue
             term = l.text
-            if id(l) in fractions and id(fractions[id(l)]) in denominator:
-                term = fraction_text(l.text, joined.get(id(l), fractions[id(l)].text))
+            rule = self.fractions.get(id(l))
+            if rule and id(rule.bottom) in denominators:
+                term = fraction_text(l.text, joined.get(id(l), rule.bottom.text))
             limit = re.fullmatch(r"([a-zA-Z])(?:\s+(∑))?", term)
             if (
                 limit
@@ -507,21 +577,7 @@ def restore_formulas(page, rows, em):
             else:
                 terms.append(term)
             previous = l
-        replacements[id(first)] = replace(
-            first,
-            x=x,
-            right=right,
-            bottom=max(bottom, *(l.bottom for l in group)),
-            text=" ".join(terms),
-            equation=True,
-            printed=printed,
-            standalone_fraction=standalone and not printed,
-            equation_tag=tag,
-            joined_denominators=tuple((*fraction_rules[k], value) for k, value in joined.items()),
-            ranges=(),
-            cmex_display=any(l.cmex_display for l in group),
-        )
-    return [replacements.get(id(l), l) for l in rows if id(l) not in used or id(l) in replacements]
+        return " ".join(terms)
 
 
 def paragraphs(page, heads, groups=None, toc=None, *, margin_blocks=None):
