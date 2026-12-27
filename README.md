@@ -149,19 +149,22 @@ paperextract paper.pdf --companion paper.xml --format bundle -o checked
 - **ページと引用**　物理ページ番号は1から始まり，空白ページも残します。印刷された番号は `label`，補正前の文字列は `raw_text`，引用の基準は本文の `text` です。柱を除くときは `engine._extract_pages` を確認します。`_NativePage` は元のブロックと上付き文字を復元した本文を対にして保持するため，配列の添字を使って別の段落に補正を当てずに済みます。[検査](tests/test_page_blocks.py)
 - **読み順と数式**　[reading.py](src/paperextract/reading.py) が行と数式候補を取得し，[reading_order.py](src/paperextract/reading_order.py) が段組み・目次・段落を決めます。添字の開始・入れ子・終了は [paper_math.py](src/paperextract/paper_math.py) の `_MathLine`，位置から分数や式番号を復元する処理は [formula_layout.py](src/paperextract/formula_layout.py) にあります。文字列と範囲の両方を[添字テスト](tests/test_math_lines.py)と[式の復元テスト](tests/test_formula_restoration.py)で確認します。
 - **表と座標**　[grid.py](src/paperextract/grid.py) と [tables.py](src/paperextract/tables.py) でセルを割り当てます。空欄と矩形の対応を保ち，回転ページでは `engine._layout` で検出時の矩形を元の PDF 座標に戻します。[検査](tests/test_preservation.py)
-- **保存と外部処理**　[cache.py](src/paperextract/cache.py) は指定された場合だけ，入力のハッシュ，版，抽出条件を照合して結果を再利用します。認識コマンドには PNG を渡します。出力に影響する設定を増やす際は `extract` の `options` とキャッシュの再利用条件を併せて確認します。
+- **字形と段落**　[glyphs.py](src/paperextract/glyphs.py) は原本を残して記号を補正します。和文などの段落の組み直しは [prose.py](src/paperextract/prose.py) にあります。
+- **数式領域と OCR**　`page.formulas` の矩形と認識に渡す PNG は [formulas.py](src/paperextract/formulas.py)，スキャンの文字認識と行座標は [scans.py](src/paperextract/scans.py) が扱います。外部スクリプトの結果に行座標は付きません。
+- **別資料との照合**　[companions.py](src/paperextract/companions.py) は抽出結果に XML などの補足情報を加えます。[review.py](src/paperextract/review.py) は指定時だけ Docling で問題のあるページを再確認します。
+- **保存**　[cache.py](src/paperextract/cache.py) は PDF の抽出結果だけを保存します。入力のハッシュ，`engine_id()` の版，`extract` の `options` が同じなら，抽出規則を編集しても古い結果を返します。開発中は `cache_dir` を省くか新しいフォルダを指定します。出力が変わる版では [`__version__`](src/paperextract/__init__.py) と [配布版](pyproject.toml) をそろえて更新し，新しい抽出条件は `options` にも加えます。
 
 段落読み取りの `READING_API` は1です。`reading_order.py`，`paper_math.py`，`formula_layout.py` の正本はこのリポジトリです。Library はこの3ファイルを同じコミットから同梱し，単独でも読み取ります。正本側から Library を読み込む依存はありません。行の形や引数を変えるときは，既存の呼び出し元で本文，行グループ，目次番号がそろうかを確認します。
 
 ### 新しい環境での全件検査
 
-リポジトリ直下で uv を使います。次のコマンドで `uv.lock` の依存関係をそろえ，Ruff，Python の全テスト，Rust の整形とテスト，その場でビルドした拡張での同じ Python テストを順に実行します。Rust と Cargo，リンカー，初回は依存関係の取得が必要です。拡張は一時フォルダに置き，読み込み元を検査します。
+リポジトリ直下で uv を使います。次のコマンドで `uv.lock` の依存関係をそろえ，Ruff，Python の全テスト，Rust の整形検査とテスト，その場でビルドした拡張での同じ Python テストを順に実行します。初回は依存関係の取得が必要です。拡張は一時フォルダに置き，読み込み元を検査します。
 
 ```bash
 uv run --locked --python 3.11 --extra layout --extra scan python tools/check.py --native
 ```
 
-検証環境は Windows x64，Python 3.11.9，uv 0.11.7，Rust 1.100.1，maturin 1.17.1，PyMuPDF と PyMuPDF4LLM 2.3 です。必要なパッケージと Cargo の依存関係が保存済みなら，`uv run` と `tools/check.py` の両方に `--offline` を付けられます。
+検証環境は Windows x64，Python 3.11.9，uv 0.11.7，Rust 1.100.1，maturin 1.17.1，PyMuPDF と PyMuPDF4LLM 2.3 です。`--native` では `uv`，`uvx`，Rust の `cargo` と `rustfmt`，リンカーを使います。`PATH` にない場合は `CARGO_HOME` に Cargo のホーム，`PAPEREXTRACT_TOOLCHAIN_BIN` にリンカーのあるフォルダを指定します。検査時は `CARGO_HOME` 直下の `bin` と後者を検索パスに加えます。必要なパッケージと Cargo の依存関係が保存済みなら，`uv run` と `tools/check.py` の両方に `--offline` を付けられます。
 
 - Rust を使わない場合は `--native` を外します。最初の Python 検査では常に拡張を無効にし，Rust 専用の検査4件をスキップします。
 - `scan` の Windows OCR 検査には Windows，Python 3.11 と対応する言語パックが必要です。利用できない場合はスキップ理由が表示されます。表の `layout` は全件検査に必要です。
@@ -183,4 +186,6 @@ uv run --locked --python 3.11 --extra layout pytest -q tests/test_acceleration.p
 uv run --no-sync python tools/benchmark.py --repeat 9 --layout
 ```
 
-以前のソースコードが別のフォルダにあるときは，`--baseline ../PaperExtract-before` のようにそのフォルダを指定します。両方を同じ環境で交互に実行し，本文，ページ番号，座標，読み順，表の内容などが一致することを確認してから，各処理の中央値を報告します。`columns` はセルを列に割り当てる処理だけの測定です。表を含む PDF 全体の処理時間は `table-extract` で確認できます。
+以前のソースコードが別のフォルダにあるときは，`--baseline ../PaperExtract-before` のようにそのフォルダを指定します。両方を同じ環境で交互に実行し，本文，ページ番号，座標，読み順，表の内容などが一致することを確認してから，各処理の中央値を報告します。表を含む PDF 全体の処理時間は `table-extract` で確認できます。
+
+セルを列に割り当てる処理だけを Python と Rust で比較する `columns-*` は，JSON の `native` が `false` だと省略されます。`check.py --native` の拡張は検査終了時に消えるので，この比較も行う場合は先に `uv pip install ./native` で開発環境に導入し，`PAPEREXTRACT_DISABLE_NATIVE` を解除してから上記の計測を実行します。
