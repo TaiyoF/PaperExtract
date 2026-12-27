@@ -152,7 +152,7 @@ paperextract paper.pdf --companion paper.xml --format bundle -o checked
 - **字形と段落**　[glyphs.py](src/paperextract/glyphs.py) は原本を残して記号を補正します。和文などの段落の組み直しは [prose.py](src/paperextract/prose.py) にあります。
 - **数式領域と OCR**　`page.formulas` の矩形と認識に渡す PNG は [formulas.py](src/paperextract/formulas.py)，スキャンの文字認識と行座標は [scans.py](src/paperextract/scans.py) が扱います。外部スクリプトの結果に行座標は付きません。
 - **別資料との照合**　[companions.py](src/paperextract/companions.py) は抽出結果に XML などの補足情報を加えます。[review.py](src/paperextract/review.py) は指定時だけ Docling で問題のあるページを再確認します。
-- **保存**　[cache.py](src/paperextract/cache.py) は PDF の抽出結果だけを保存します。入力のハッシュ，`engine_id()` の版，`extract` の `options` が同じなら，抽出規則を編集しても古い結果を返します。開発中は `cache_dir` を省くか新しいフォルダを指定します。出力が変わる版では [`__version__`](src/paperextract/__init__.py) と [配布版](pyproject.toml) をそろえて更新し，新しい抽出条件は `options` にも加えます。
+- **保存**　[cache.py](src/paperextract/cache.py) は PDF の抽出結果だけを保存します。入力のハッシュ，`engine_id()` の版，`extract` の `options` が同じなら，抽出規則を編集しても古い結果を返します。開発中は `cache_dir` を省くか新しいフォルダを指定します。新しい抽出条件は `options` にも加えます。出力が変わる版では [`__version__`](src/paperextract/__init__.py) と [配布版](pyproject.toml) をそろえて更新し，`uv lock` で更新した `uv.lock` も一緒にコミットします。
 
 段落読み取りの `READING_API` は1です。`reading_order.py`，`paper_math.py`，`formula_layout.py` の正本はこのリポジトリです。Library はこの3ファイルを同じコミットから同梱し，単独でも読み取ります。正本側から Library を読み込む依存はありません。行の形や引数を変えるときは，既存の呼び出し元で本文，行グループ，目次番号がそろうかを確認します。
 
