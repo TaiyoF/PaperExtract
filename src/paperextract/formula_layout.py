@@ -177,12 +177,14 @@ class _Formulas:
                     return True
                 continue
             candidate = rank(bottom.y, bottom.bottom)
-            if any((top + low) / 2 > y + 0.1 * self.em and rank(top, low) <= candidate for top, low in ink):
+            if any(
+                (top + low) / 2 > y + 0.1 * self.em and rank(top, low) <= candidate for top, low, _ in ink
+            ):
                 return True
         return False
 
     def _bar_ink(self, line, x, right):
-        """Vertical extents of actual glyphs over the bar's horizontal span."""
+        """Vertical extents and baselines of glyphs within the width of a bar."""
         if not hasattr(self.page, "get_text"):
             return None
         chars = self._characters.get((line.block, line.index), ())
@@ -192,7 +194,8 @@ class _Formulas:
         for char in chars:
             left, top, end, low = char["bbox"]
             if char["c"].strip() and x <= (left + end) / 2 <= right:
-                ink.append((top, low))
+                origin = char.get("origin")
+                ink.append((top, low, origin[1] if origin else None))
         return ink
 
     def _unused(self, lines):
@@ -318,9 +321,16 @@ class _Formulas:
                         _middle(top) <= (y + low) / 2 < pair.y
                         or low - y < 0.85 * (top.bottom - top.y)
                         and low > top.y - 0.25 * top.size
-                        for y, low in ink
+                        for y, low, _ in ink
                     ):
                         return False
+                    # Different point sizes move the glyph centers even when
+                    # a split numerator was printed on a common baseline.
+                    if ink:
+                        original = self._bar_ink(top, pair.x, pair.right) or ()
+                        baselines = {round(base, 2) for _, _, base in original if base is not None}
+                        if any(base is not None and round(base, 2) in baselines for _, _, base in ink):
+                            return False
             if (
                 not other.math
                 and abs(_middle(other) - _middle(top)) < 0.3 * min(other.size, top.size)
