@@ -7,6 +7,8 @@ PaperExtract は，学術論文の PDF から本文・表・数式を取り出�
 - **スキャン PDF・外部 OCR 対応**　Windows 内蔵の OCR に加え，自作スクリプトや外部の OCR・数式認識ツールと連携して処理できます。
 - **複数形式の出力**　プレーンテキスト，Markdown，JSON，一括出力（`bundle`）に対応し，CLI・Python のどちらからでも利用できます。
 
+[開発テストと変更箇所の案内](#開発テスト)
+
 ## クイックスタート
 
 Python 3.11 以降を使います。まずは次のコマンドでインストールします。
@@ -140,21 +142,38 @@ paperextract paper.pdf --companion paper.xml --format bundle -o checked
 
 ## 開発テスト
 
-まず，表と数式を扱える環境を作り，Python 版のテストを実行します。
+### 処理の流れと変更箇所
+
+コマンドの入口は [cli.py](src/paperextract/cli.py) の `main`，Python からの入口は [engine.py](src/paperextract/engine.py) の `extract` です。どちらも `engine` が PDF を開き，ページ単位の処理を呼んで [document.py](src/paperextract/document.py) の `Document` にまとめます。CLI のファイル出力と標準出力は `cli.py` にあります。
+
+- **ページと引用**　物理ページ番号は1から始まり，空白ページも残します。印刷された番号は `label`，補正前の文字列は `raw_text`，引用の基準は本文の `text` です。柱を除くときは `engine._extract_pages` を確認します。`_NativePage` は元のブロックと上付き文字を復元した本文を対にして保持するため，配列の添字を使って別の段落に補正を当てずに済みます。[検査](tests/test_page_blocks.py)
+- **読み順と数式**　[reading.py](src/paperextract/reading.py) が行と数式候補を取得し，[reading_order.py](src/paperextract/reading_order.py) が段組み・目次・段落を決めます。添字の開始・入れ子・終了は [paper_math.py](src/paperextract/paper_math.py) の `_MathLine`，位置から分数や式番号を復元する処理は [formula_layout.py](src/paperextract/formula_layout.py) にあります。文字列と範囲の両方を[添字テスト](tests/test_math_lines.py)と[式の復元テスト](tests/test_formula_restoration.py)で確認します。
+- **表と座標**　[grid.py](src/paperextract/grid.py) と [tables.py](src/paperextract/tables.py) でセルを割り当てます。空欄と矩形の対応を保ち，回転ページでは `engine._layout` で検出時の矩形を元の PDF 座標に戻します。[検査](tests/test_preservation.py)
+- **保存と外部処理**　[cache.py](src/paperextract/cache.py) は指定された場合だけ，入力のハッシュ，版，抽出条件を照合して結果を再利用します。認識コマンドには PNG を渡します。出力に影響する設定を増やす際は `extract` の `options` とキャッシュの再利用条件を併せて確認します。
+
+段落読み取りの `READING_API` は1です。`reading_order.py`，`paper_math.py`，`formula_layout.py` の正本はこのリポジトリです。Library はこの3ファイルを同じコミットから同梱し，単独でも読み取ります。正本側から Library を読み込む依存はありません。行の形や引数を変えるときは，既存の呼び出し元で本文，行グループ，目次番号がそろうかを確認します。
+
+### 新しい環境での全件検査
+
+リポジトリ直下で uv を使います。次のコマンドで `uv.lock` の依存関係をそろえ，Ruff，Python の全テスト，Rust の整形とテスト，その場でビルドした拡張での同じ Python テストを順に実行します。Rust と Cargo，リンカー，初回は依存関係の取得が必要です。拡張は一時フォルダに置き，読み込み元を検査します。
 
 ```bash
-uv sync --locked --python 3.11 --extra layout
-uv run --locked --extra layout pytest -q
+uv run --locked --python 3.11 --extra layout --extra scan python tools/check.py --native
 ```
 
-任意の Rust 拡張（`paperextract-accel`）を有効にしてテストする場合は，`uv sync` の後に `./native` を追加し，`--no-sync` 付きで実行します。
+検証環境は Windows x64，Python 3.11.9，uv 0.11.7，Rust 1.100.1，maturin 1.17.1，PyMuPDF と PyMuPDF4LLM 2.3 です。必要なパッケージと Cargo の依存関係が保存済みなら，`uv run` と `tools/check.py` の両方に `--offline` を付けられます。
+
+- Rust を使わない場合は `--native` を外します。最初の Python 検査では常に拡張を無効にし，Rust 専用の検査4件をスキップします。
+- `scan` の Windows OCR 検査には Windows，Python 3.11 と対応する言語パックが必要です。利用できない場合はスキップ理由が表示されます。表の `layout` は全件検査に必要です。
+- Rust に絞るときは，環境を用意した後に `uv run --no-sync python tools/check_native.py` を実行します。拡張を開発環境に常設する場合は `uv pip install ./native` の後に `uv run --no-sync pytest -q -rs` で確認できます。
+
+### 解析を再利用できる条件
+
+回転角の異なる架空の4ページで，`native` は文字ブロック用の解析を各ページ1回，`reading` と和文の `auto` は別の文字処理条件でも各1回行いました。補正前の原文と補正済みのページは混ぜません。架空の罫線表では，対応版のレイアウト推論を2回から1回に減らしても全矩形と表を含む抽出結果が一致しました。条件の異なる版や失敗時には別に解析します。
 
 ```bash
-uv pip install ./native
-uv run --no-sync pytest -q
+uv run --locked --python 3.11 --extra layout pytest -q tests/test_acceleration.py::test_one_parse_per_text_mode tests/test_layout_reuse.py::test_installed_layout_returns_the_same_boxes_and_table tests/test_reading_order.py::test_reuse_column_order_only_until_the_text_or_geometry_changes
 ```
-
-ソースを変更したあとは，`uv run --no-sync python tools/check_native.py` で Rust のテストと接続の確認をまとめて実行できます。新しくビルドした拡張を一時フォルダに入れ，その拡張が実際に読み込まれていることを確認してからテストします。
 
 ### 速度と抽出結果を比較する
 
