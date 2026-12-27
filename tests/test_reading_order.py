@@ -58,3 +58,50 @@ def test_joins_preserve_compounds_and_only_drop_discretionary_hyphens():
     assert reading.join_lines("predic-", "tive") == "predictive"
     assert reading.join_lines("soft\u00ad", "hyphen") == "softhyphen"
     assert reading.join_lines("日本語", "の段落") == "日本語の段落"
+
+
+def test_fraction_uses_the_rule_and_denominator_order_across_fonts():
+    with pdf.open() as doc:
+        page = doc.new_page(width=500, height=700)
+        page.draw_line((150, 180), (200, 180))
+        page.insert_text((170, 176), "2", fontname="symb", fontsize=12)
+        page.insert_text((181, 192), "4", fontname="symb", fontsize=12)
+        page.insert_text((152, 192), "3+", fontsize=12)
+        groups = []
+        assert reading.paragraphs(page, set(), groups) == r"\frac{2}{3+4}"
+        [[formula]] = groups
+        assert formula.standalone_fraction
+        assert (formula.x, formula.right) == (150, 200)
+        assert formula.joined_denominators == ((150, 200, 180, "3+4"),)
+
+
+def test_sum_limits_share_the_expression_range_across_blocks():
+    rows = [
+        reading.Line(20, 40, 50, 50, "∑^{n}", 10, 0, 0, ranges=((0, 5),)),
+        reading.Line(51, 40, 90, 52, "_{i} x", 10, 0, 1, ranges=((0, 4), (5, 6))),
+    ]
+    (line,) = reading.combine_limits(rows)
+    assert line.text == "∑^{n}_{i} x"
+    assert line.ranges == ((0, 9), (10, 11))
+    assert (line.x, line.y, line.right, line.bottom) == (20, 40, 90, 52)
+
+
+def test_margin_notes_follow_the_body_despite_overlapping_baselines():
+    with pdf.open() as doc:
+        page = doc.new_page(width=600, height=740)
+        for i in range(5):
+            text = f"Main body line {i} extends across enough space to align the prose of this article."
+            page.insert_text((42, 110 + 18 * i), text, fontsize=10)
+        for i in range(3):
+            page.insert_text((480, 110 + 15 * i), f"Note {i}", fontsize=8)
+        rows = reading.article_order(page, list(reading.lines(page, set())))
+        assert [col for col, _ in rows] == [0] * 5 + [3] * 3
+        assert reading.paragraphs(page, set()).split("\n\n") == [line.text for _, line in rows]
+
+
+def test_upside_down_ocr_box_uses_the_reversed_line_origin():
+    with pdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        page.set_rotation(180)
+        line = {"dir": (-1, 0), "spans": [{"text": "Reverse", "origin": (40, 30)}]}
+        assert reading.upright(page, (10, 20, 40, 32), line) == (560, 760, 590, 772)
