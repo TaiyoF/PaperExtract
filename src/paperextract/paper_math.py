@@ -111,6 +111,100 @@ def decode_math(font, text):
     return TRUNCATED.sub(restore, text)
 
 
+class _MathLine:
+    """Text, math ranges and open script of one line while its spans are appended.
+
+    openers: line endings after which prose following a math range needs no space.
+    bare_script: whether a script may begin a math range without a base before it.
+    """
+
+    def __init__(self, openers, *, bare_script):
+        self.openers = openers
+        self.bare_script = bare_script
+        self.text = ""
+        self.ranges = []
+        self.start = None
+        self.strict = False
+        self.script = ""
+        self.script_size = self.script_y = 0
+        self.inner = self.nested = False
+
+    def space(self):
+        if self.text and not self.text.endswith(" "):
+            self.text += " "
+
+    def script_mode(self, span, mode):
+        """Resolve nesting before the caller decides whether the token continues a math range."""
+        self.inner = self.script and span["size"] < self.script_size * 0.85
+        return self.script if self.inner else mode
+
+    def close_script(self):
+        if self.script:
+            self.text = self.text.rstrip() + ("}}" if self.nested else "}")
+        self.script = ""
+        self.nested = False
+
+    def close_range(self):
+        if self.start is not None and self.strict:
+            self.ranges.append((self.start, len(self.text.rstrip())))
+        self.start = None
+
+    def advance(self, span, raw, token, mode, math, strict=True):
+        """Close what the token ends, separate it, then open or nest its script."""
+        if self.script and (self.script != mode or not math):
+            self.close_script()
+        if self.start is not None and not math:
+            self.close_range()
+            if (token[0].isalpha() or token.startswith("(")) and not self.text.endswith(self.openers):
+                self.text += " "
+        if not mode and (
+            raw[0].isspace()
+            or math
+            and self.start is None
+            and self.text[-1:].isalnum()
+            and token[0].isalnum()
+        ):
+            self.space()
+        if not math:
+            return
+        if self.start is None:
+            self.start = len(self.text)
+            self.strict = False
+        if strict:
+            self.strict = True
+        if mode and not self.script:
+            end = len(self.text.rstrip())
+            if self.bare_script or self.start < end:
+                self.start = min(self.start, end)
+                self.text = self.text[:end] + mode + "{"
+                self.script = mode
+                self.script_size = span["size"]
+                self.script_y = span["origin"][1]
+        elif self.inner and not self.nested:
+            self.text += "_{" if span["origin"][1] > self.script_y else "^{"
+            self.nested = True
+        elif self.nested and span["size"] >= self.script_size * 0.85:
+            self.text += "}"
+            self.nested = False
+
+    def drop_stroke(self):
+        """Remove a separately painted negation stroke and return the space its symbol needs."""
+        self.text = self.text.rstrip()[:-1]
+        if self.start is not None:
+            self.start = min(self.start, len(self.text))
+        return "" if not self.text or self.text.endswith(" ") else " "
+
+    def append(self, raw, token):
+        self.text += token
+        if raw[-1].isspace():
+            self.text += " "
+
+    def finish(self):
+        self.close_script()
+        self.close_range()
+        return self.text.rstrip(), self.ranges
+
+
 def tx_line(spans):
     """Recover inline math without matching single variables inside prose."""
     base = max(
@@ -119,26 +213,19 @@ def tx_line(spans):
         default=spans[0],
     )
     size = max(base["size"], 0.01)
-    text = ""
-    ranges = []
-    start = None
-    script = ""
-    script_size = script_y = 0
-    nested = False
+    line = _MathLine((" ", "("), bare_script=True)
     for index, span in enumerate(spans):
         font = span["font"].rsplit("+", 1)[-1]
         raw = decode_math(font, span["text"])
         token = " ".join(raw.split())
         if not token:
-            if text and not text.endswith(" "):
-                text += " "
+            line.space()
             continue
         delta = (span["origin"][1] - base["origin"][1]) / size
         small = span["size"] < 0.86 * size and font != "txexs"
-        mode = ("_" if delta > 0.09 else "^" if delta < -0.14 else "") if small else ""
-        inner = script and span["size"] < script_size * 0.85
-        if inner:
-            mode = script
+        mode = line.script_mode(
+            span, ("_" if delta > 0.09 else "^" if delta < -0.14 else "") if small else ""
+        )
         function = re.fullmatch(r"logit|log|exp|sin|cos|normal|binomial|exponential|poisson|Pr", token)
         math = (
             token in ("ˆ", "˜")
@@ -146,55 +233,18 @@ def tx_line(spans):
             or font.startswith(("txsy", "txmi", "txex"))
             or function
             and index + 1 < len(spans)
-            and spans[index + 1]["text"].strip()[:1] in ("(", "−", "+", "|")
-            or function
-            and index + 1 < len(spans)
-            and spans[index + 1]["size"] < 0.86 * size
-            or start is not None
+            and (
+                spans[index + 1]["text"].strip()[:1] in ("(", "−", "+", "|")
+                or spans[index + 1]["size"] < 0.86 * size
+            )
+            or line.start is not None
             and (mode or re.fullmatch(r"[\d.,()]+", token))
         )
-        if script and (script != mode or not math):
-            text = text.rstrip() + ("}}" if nested else "}")
-            script = ""
-            nested = False
-        if start is not None and not math:
-            ranges.append((start, len(text.rstrip())))
-            start = None
-            if (token[0].isalpha() or token.startswith("(")) and not text.endswith((" ", "(")):
-                text += " "
-        if (
-            not mode
-            and text
-            and not text.endswith(" ")
-            and (raw[0].isspace() or math and start is None and text[-1].isalnum() and token[0].isalnum())
-        ):
-            text += " "
-        if math:
-            if start is None:
-                start = len(text)
-            if mode and not script:
-                if start == len(text):
-                    start = len(text.rstrip())
-                text = text.rstrip() + mode + "{"
-                script = mode
-                script_size = span["size"]
-                script_y = span["origin"][1]
-            elif inner and not nested:
-                text += "_{" if span["origin"][1] > script_y else "^{"
-                nested = True
-            elif nested and span["size"] >= script_size * 0.85:
-                text += "}"
-                nested = False
-        elif span["flags"] & 1:
+        line.advance(span, raw, token, mode, math)
+        if not math and span["flags"] & 1:
             token = token.translate(SUPERSCRIPT)
-        text += token
-        if raw[-1].isspace():
-            text += " "
-    text = text.rstrip()
-    if script:
-        text += "}}" if nested else "}"
-    if start is not None:
-        ranges.append((start, len(text)))
+        line.append(raw, token)
+    text, ranges = line.finish()
     return text, tuple((a, b) for a, b in ranges if re.search(r"[a-zA-Zα-ωΑ-Ω∑∏∫]", text[a:b]))
 
 
@@ -277,35 +327,26 @@ def inline_math_line(spans, has_bracket_pair=False):
                 return parsed[j]
         return None
 
-    text = ""
-    ranges = []
-    start = None
-    script = ""
-    script_size = script_y = 0
-    nested = False
-    has_strict_in_run = False
+    line = _MathLine((" ", "(", "[", "{"), bare_script=False)
     for index, (span, font, raw, token, strict) in enumerate(parsed):
         if not token:
-            if text and not text.endswith(" "):
-                text += " "
+            line.space()
             continue
         delta = (span["origin"][1] - base["origin"][1]) / size
         small = span["size"] < 0.86 * size and not CMEX_FONT.search(font)
-        mode = (
+        mode = line.script_mode(
+            span,
             ("_" if delta > 0.09 else "^" if (delta < -0.14 or (span.get("flags", 0) & 1)) else "")
             if small
-            else ""
+            else "",
         )
-        inner = script and span["size"] < script_size * 0.85
-        if inner:
-            mode = script
         nxt = next_nonempty(index)
         is_func = bool(INLINE_MATH_FUNC.match(token)) and (
             nxt is not None
             and (nxt[4] or nxt[3][:1] in ("(", "[", "−", "+", "|") or nxt[0]["size"] < 0.86 * size)
         )
         is_open_lead = (
-            start is None
+            line.start is None
             and not CJK.search(token)
             and bool(re.fullmatch(r"[\(\[\{]+", token))
             and nxt is not None
@@ -315,69 +356,24 @@ def inline_math_line(spans, has_bracket_pair=False):
             nxt is None or (not nxt[4] and not INLINE_MATH_BRIDGE.match(nxt[3]))
         )
         is_bridge = (
-            start is not None
+            line.start is not None
             and not CJK.search(token)
             and not is_trail_punct
             and (bool(mode) or bool(INLINE_MATH_BRIDGE.match(token)) or is_func)
         )
-        math = (strict and not is_trail_punct) or is_open_lead or is_bridge or (start is None and is_func)
-        if script and (script != mode or not math):
-            text = text.rstrip() + ("}}" if nested else "}")
-            script = ""
-            nested = False
-        if start is not None and not math:
-            if has_strict_in_run:
-                ranges.append((start, len(text.rstrip())))
-            start = None
-            has_strict_in_run = False
-            if (token[0].isalpha() or token.startswith("(")) and not text.endswith((" ", "(", "[", "{")):
-                text += " "
-        if (
-            not mode
-            and text
-            and not text.endswith(" ")
-            and (raw[0].isspace() or math and start is None and text[-1].isalnum() and token[0].isalnum())
-        ):
-            text += " "
-        if math:
-            if start is None:
-                start = len(text)
-                has_strict_in_run = False
-            if strict or mode:
-                has_strict_in_run = True
-            if mode and not script and start < len(text.rstrip()):
-                text = text.rstrip() + mode + "{"
-                script = mode
-                script_size = span["size"]
-                script_y = span["origin"][1]
-            elif inner and not nested:
-                text += "_{" if span["origin"][1] > script_y else "^{"
-                nested = True
-            elif nested and span["size"] >= script_size * 0.85:
-                text += "}"
-                nested = False
-        elif (span["flags"] & 1) and small:
+        math = (
+            (strict and not is_trail_punct) or is_open_lead or is_bridge or (line.start is None and is_func)
+        )
+        line.advance(span, raw, token, mode, math, strict=strict or mode)
+        if not math and (span["flags"] & 1) and small:
             token = token.translate(SUPERSCRIPT)
         token = re.sub(r"/\s*∈", "∉", token)
         token = re.sub(r"\u0338\s*=", " ≠", token)
-        if token.startswith("∈") and text.rstrip().endswith("/"):
-            text = text.rstrip()[:-1]
-            if start is not None and start > len(text):
-                start = len(text)
-            token = ("" if not text or text.endswith(" ") else " ") + "∉" + token[1:]
-        elif token.startswith("=") and text.rstrip().endswith("\u0338"):
-            text = text.rstrip()[:-1]
-            if start is not None and start > len(text):
-                start = len(text)
-            token = ("" if not text or text.endswith(" ") else " ") + "≠" + token[1:]
-        text += token
-        if raw[-1].isspace():
-            text += " "
-    text = text.rstrip()
-    if script:
-        text += "}}" if nested else "}"
-    if start is not None and has_strict_in_run:
-        ranges.append((start, len(text)))
+        for symbol, stroke, negated in (("∈", "/", "∉"), ("=", "\u0338", "≠")):
+            if token.startswith(symbol) and line.text.rstrip().endswith(stroke):
+                token = line.drop_stroke() + negated + token[1:]
+        line.append(raw, token)
+    text, ranges = line.finish()
     cleaned = []
     for a, b in ranges:
         b = min(b, len(text))
