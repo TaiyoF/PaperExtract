@@ -138,14 +138,44 @@ class _Formulas:
         # symbol from below it. A second horizontal stroke is not evidence.
         if _middle(bottom) - y < 0.46 * self.em:
             return False
-        return any(
-            x - 0.25 * self.em <= line.x < (x + right) / 2
-            and line.right > right
-            and line.y <= y < line.bottom
-            and abs(_middle(line) - y) < 0.46 * self.em
-            and line.bottom > bottom.y
-            for line in self.texts
-        )
+        for line in self.texts:
+            if not (
+                x - 0.25 * self.em <= line.x < (x + right) / 2
+                and line.right > right
+                and line.y <= y < line.bottom
+                and abs(_middle(line) - y) < 0.46 * self.em
+                and line.bottom > bottom.y
+            ):
+                continue
+            # A following numerator can also fuse with this line's prose.
+            # Its line box overlaps a real denominator in that case. Use the
+            # actual ink under the bar, not the height of the surrounding prose.
+            ink = self._bar_ink(line, x, right)
+            if ink is None:
+                # A caller may supply only positioned rows, without a text layer.
+                if bottom.bottom > line.bottom:
+                    return True
+                continue
+            if any(
+                (top + low) / 2 > y and abs(top - y) < abs(bottom.y - y) and low < bottom.bottom
+                for top, low in ink
+            ):
+                return True
+        return False
+
+    def _bar_ink(self, line, x, right):
+        """Vertical extents of actual glyphs over the bar's horizontal span."""
+        if not hasattr(self.page, "get_text"):
+            return None
+        chars = self._characters.get((line.block, line.index), ())
+        if not chars:
+            return None
+        ink = []
+        for char in chars:
+            left, top, end, low = char["bbox"]
+            if char["c"].strip() and x <= (left + end) / 2 <= right:
+                ink.append((top, low))
+        return ink
 
     def _unused(self, lines):
         # Stay lazy. Callers may use a line up while they are still reading the rest.
@@ -261,9 +291,15 @@ class _Formulas:
                 and other.right > pair.x
                 and _middle(other) < pair.y
                 and other.bottom > top.y - 0.25 * top.size
-                and (_middle(other) >= host.y or other.size < top.size)
             ):
-                return False
+                if _middle(other) >= host.y or other.size < top.size:
+                    return False
+                # A previous prose line can contain a separately drawn part
+                # of this numerator even when its own center lies above it.
+                if not other.math and other.bottom > host.y:
+                    ink = self._bar_ink(other, pair.x, pair.right)
+                    if ink and any(host.y <= (y + low) / 2 < pair.y for y, low in ink):
+                        return False
             if (
                 not other.math
                 and abs(_middle(other) - _middle(top)) < 0.3 * min(other.size, top.size)
@@ -283,6 +319,10 @@ class _Formulas:
         for line in nearby:
             pair = self._by_denominator.get(id(line))
             if not pair or id(pair.top) in band or id(pair.top) in self.used:
+                continue
+            # An earlier denominator is not a missing numerator of this
+            # fraction, even if the PDF paints the lower line first.
+            if id(pair.top) in self._by_denominator:
                 continue
             if self._single_numerator(pair, host):
                 missing.append(pair.top)

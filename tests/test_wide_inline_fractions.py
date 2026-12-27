@@ -303,3 +303,79 @@ def test_denominator_fused_to_following_text_does_not_borrow_the_next_numerator(
     assert ratios == ["1/" + value for i, value in enumerate(digits) if i not in mixed]
     assert Counter("".join(pg.raw_text.split())) == Counter("".join(pg.text.split()).replace("/", ""))
     assert all(not block["trace"].get("unmapped") for block in pg.blocks)
+
+
+def _offset_rows(rows, bottom_up=True, reverse_marks=True):
+    with pdf.open() as doc:
+        page = doc.new_page()
+        for y, host, top, lower, size, gap, rise, drop in rows[::-1] if bottom_up else rows:
+            a, b = (pdf.get_text_length(s, fontname="symb", fontsize=size) for s in (top, lower))
+            width = max(a, b) + 2
+            page.insert_text((112 + width + gap, y + 3.88), "remains here", fontsize=10)
+            page.insert_text((109 - pdf.get_text_length(host, fontsize=10), y + 3.88), host, fontsize=10)
+            page.draw_line((112, y), (112 + width, y), width=0.4)
+            marks = [(lower, y + drop, b), (top, y - rise, a)]
+            for mark, baseline, w in marks if reverse_marks else marks[::-1]:
+                page.insert_text((112 + (width - w) / 2, baseline), mark, fontname="symb", fontsize=size)
+        for i in range(4):
+            page.insert_text((48, 220 + 15 * i), "Other source text in this document.", fontsize=10)
+        return doc.tobytes()
+
+
+@pytest.mark.parametrize("spacing", [10, 10.5, 11, 12, 14])
+@pytest.mark.parametrize("bottom_up", [False, True])
+@pytest.mark.parametrize("reverse_marks", [False, True])
+def test_merged_neighbor_does_not_displace_an_independent_denominator(spacing, bottom_up, reverse_marks):
+    # Depending on grouping, c+d and the preceding "remains here" may
+    # share a line whose whole bounding box covers the independent b.
+    raw = _offset_rows(
+        [
+            (100, "The value of", "a+b", "b", 6, 0, 1.6, 6.9),
+            (100 + spacing, "Next value of", "c+d", "x+y+z", 5, 5, 2.5, 4.75),
+        ],
+        bottom_up,
+        reverse_marks,
+    )
+    pg = extract(raw, profile="reading", trace=True).pages[0]
+    expr = r"\frac{a+b}{b}"
+    assert pg.text.startswith("The value of " + expr)
+    assert r"\frac{b}" not in pg.text
+    with pdf.open(stream=raw, filetype="pdf") as doc:
+        groups = []
+        assert reading.paragraphs(doc[0], set(), groups) == pg.text
+        assert pg.raw_text == doc[0].get_text()
+        first = groups[0][0]
+        assert first.expressions == (expr,)
+    owners = [
+        (trace["original"][slice(*span["source"])], pg.text[slice(*span["output"])])
+        for trace in (block["trace"] for block in pg.blocks)
+        for span in trace["spans"]
+        if trace["original"][slice(*span["source"])] in ("a+b", "b")
+    ]
+    assert sorted(owners) == [("a+b", first.text), ("b", first.text)]
+
+
+@pytest.mark.parametrize("spacing, gap", [(10, 0), (11, 5)])
+def test_a_tall_glyph_in_neighboring_prose_is_not_a_closer_denominator(spacing, gap):
+    raw = _offset_rows(
+        [
+            (100, "The value of", "a+b", "b", 6, gap, 2.5, 6.9),
+            (100 + spacing, "Next value of", "12", "123", 8, 3, 2.5, 9.2),
+        ]
+    )
+    pg = extract(raw, profile="reading", trace=True).pages[0]
+    assert pg.text.count(r"\frac{a+b}{b}") == 1
+    assert r"\frac{b}" not in pg.text
+
+
+def test_a_hidden_part_of_the_next_numerator_blocks_a_spurious_pair():
+    raw = _offset_rows(
+        [
+            (100, "The value of", "12", "b", 7, 0, 1.6, 8.05),
+            (111, "Next value of", "a+b", "b", 6, 0, 1.2, 6.9),
+            (122, "Last value of", "a+b", "123", 5, 0, 2.5, 5.75),
+        ]
+    )
+    pg = extract(raw, profile="reading", trace=True).pages[0]
+    assert r"\frac{b}{123}" not in pg.text
+    assert pg.text == extract(raw, profile="reading").pages[0].text
