@@ -6,6 +6,7 @@ from contextlib import ExitStack, nullcontext
 from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from typing import NamedTuple
 
 import pymupdf as pdf
 
@@ -127,6 +128,18 @@ def _stats_order(text, details=None, *, stacked=None):
     return text
 
 
+class _NativePage(NamedTuple):
+    """One page's evidence, with each block beside the text it adds to the body.
+
+    The body text can restore a superscript that the block's own text lacks.
+    Pairs keep the two together without a second lookup by list position.
+    """
+
+    page: Page
+    body: list[tuple[dict, str]]
+    stacked: int
+
+
 def _native_page(page, original):
     # Share one MuPDF parse only within this page and extraction mode. A
     # corrected copy must never supply the original text used as evidence.
@@ -137,25 +150,24 @@ def _native_page(page, original):
     source = original.get_text("text", sort=False, textpage=textpage if same_text else None)
     details = {block["number"]: block for block in page.get_text("dict", textpage=textpage)["blocks"]}
     del textpage
-    blocks, powers = [], {}
+    body = []
     for b in raw:
         if b[6] != 0:
             continue
         detail = details.get(b[5], {})
         directions = dict.fromkeys(tuple(line["dir"]) for line in detail.get("lines", []))
-        blocks.append(
-            {
-                "number": b[5],
-                "bbox": list(b[:4]),
-                "text": b[4],
-                "directions": [list(v) for v in directions],
-                "margin": False,
-            }
-        )
+        block = {
+            "number": b[5],
+            "bbox": list(b[:4]),
+            "text": b[4],
+            "directions": [list(v) for v in directions],
+            "margin": False,
+        }
         restored = _powers(b[4], detail)
-        if restored != b[4]:
-            powers[len(blocks) - 1] = restored
-    stacked = _stacked_count(details) if any("η" in b["text"] for b in blocks) else 0
+        # Share the source string unless it changed. A long document would
+        # otherwise hold most of its text twice until the second pass.
+        body.append((block, restored if restored != b[4] else b[4]))
+    stacked = _stacked_count(details) if any("η" in block["text"] for block, _ in body) else 0
     result = Page(
         page.number + 1,
         page.get_label(),
@@ -165,24 +177,24 @@ def _native_page(page, original):
         "native",
         source,
         "",
-        blocks,
+        [block for block, _ in body],
     )
-    return result, powers, stacked
+    return _NativePage(result, body, stacked)
 
 
 def _extract_pages(doc, original, profile):
     """Count recurring margins while parsing the native text once per page.
 
-    Only the output blocks and sparse corrections survive the first pass.
+    Only the output blocks and their body text survive the first pass.
     Keep MuPDF pages, span dictionaries and text pages out of document-wide state.
     """
     markers = Counter()
     kana = chars = 0
     pending = []
     for page in doc:
-        row = _native_page(page, page if doc is original else original[page.number])
-        item, _, _ = row
-        pending.append(row)
+        native = _native_page(page, page if doc is original else original[page.number])
+        item = native.page
+        pending.append(native)
         markers.update({key for b in item.blocks for key in _margin_keys(b, item.height, page.number)})
         if profile == "auto":
             for b in item.blocks:
@@ -190,15 +202,15 @@ def _extract_pages(doc, original, profile):
                 kana += len(_KANA.findall(b["text"]))
     use_reader = profile == "reading" or (profile == "auto" and kana >= 3 and kana * 50 >= chars)
     pages = []
-    for item, powers, stacked in pending:
-        body = []
-        for index, block in enumerate(item.blocks):
+    for item, body, stacked in pending:
+        kept = []
+        for block, text in body:
             block["margin"] = any(
                 markers[key] >= 3 for key in _margin_keys(block, item.height, item.number - 1)
             )
             if not block["margin"]:
-                body.append(powers.get(index, block["text"]))
-        text = _stats_order("".join(body), stacked=stacked)
+                kept.append(text)
+        text = _stats_order("".join(kept), stacked=stacked)
         _finish_page(doc, item, text, use_reader and (profile == "reading" or _KANA.search(item.raw_text)))
         pages.append(item)
     return pages
