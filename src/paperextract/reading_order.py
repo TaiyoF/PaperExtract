@@ -667,19 +667,27 @@ def _matching_line(rows, line):
     return spans
 
 
-def _unmarked_superscript_digit(spans):
+def _unmarked_superscript_digits(spans):
     non_blank = [s for s in spans if s["text"].strip()]
     if not non_blank:
-        return False
+        return 0
     base = max(non_blank, key=lambda s: s["size"])
     size = max(base["size"], 0.01)
-    return any(
+    return sum(
         not (s["flags"] & 1)
         and s["size"] < 0.86 * size
         and (s["origin"][1] - base["origin"][1]) / size < -0.14
-        and re.fullmatch(r"\d+", s["text"].strip())
+        and bool(re.search(r"\d", s["text"]))
         for s in non_blank
     )
+
+
+def _has_flattened_superscript(spans, text, ranges):
+    unmarked = _unmarked_superscript_digits(spans)
+    if not unmarked:
+        return False
+    captured = sum(len(re.findall(r"\^\{[^}]*\d[^}]*\}", text[a:b])) for a, b in ranges)
+    return unmarked > captured
 
 
 def _leading_note(line, spans, originals):
@@ -757,21 +765,21 @@ def _leading_note(line, spans, originals):
             )
             tail, ranges = inline_math_line(rebuilt_spans, has_bracket_pair)
             ranges = tuple(ranges)
-        elif line.ranges or _unmarked_superscript_digit(rebuilt_spans):
+        elif line.ranges:
             return None
         else:
             tail = line.text[1:].lstrip()
             ranges = ()
-        if not tail:
+        if not tail or _has_flattened_superscript(rebuilt_spans, tail, ranges):
             return None
     else:
         tail = line.text[1:].lstrip()
         cut = len(line.text) - len(tail)
         if not tail or any(a < cut for a, _ in line.ranges):
             return None
-        if not line.ranges and _unmarked_superscript_digit(spans[1:]):
-            return None
         ranges = tuple((a - cut, b - cut) for a, b in line.ranges)
+        if _has_flattened_superscript(spans[1:], tail, ranges):
+            return None
     body = replace(
         line,
         text=tail,
@@ -784,12 +792,13 @@ def _leading_note(line, spans, originals):
     return body, mark
 
 
-def _left_neighbors(rows, left, body):
+def _left_neighbors(rows, left, body, *, skip=-1):
     """The base can be taller than the prose or painted after the raised digit."""
     return [
         j
         for j, prev in enumerate(rows)
-        if prev is not None
+        if j != skip
+        and prev is not None
         and prev.x < left
         and abs(prev.right - left) < 0.5 * body.size
         and max(prev.y, body.y) < min(prev.bottom, body.bottom)
@@ -868,7 +877,7 @@ def repair_note_markers(page, rows, *, trace=None, clean_bell=False, data=None):
             value = mark["text"]
             left, _, right, _ = mark["bbox"]
 
-        owners = _left_neighbors(rows, left, body)
+        owners = _left_neighbors(rows, left, body, skip=i)
         if len(owners) > 1:
             continue
         rule = "note-marker"

@@ -350,7 +350,16 @@ def test_reverse_paint_order_keeps_attached_note_after_rebuilt_inline_math():
     assert {"note-marker", "math-range"} <= rules and "paragraph-join" not in rules
 
 
-def test_prose_with_unflagged_raised_digit_keeps_warning_instead_of_flattening():
+@pytest.mark.parametrize(
+    ("lead", "raised", "after", "bad"),
+    [
+        ("about 10", "4", " people", "104"),
+        ("people", "1,2", " changed", "people1,2"),
+        ("about 10", "-4", " people", "10-4"),
+        ("about 10", "4,", " people", "104,"),
+    ],
+)
+def test_prose_with_unflagged_raised_digit_keeps_warning_instead_of_flattening(lead, raised, after, bad):
     with pdf.open() as doc:
         page = doc.new_page()
         encoded = "\x04".encode("utf-16-be").hex().encode("ascii")
@@ -359,11 +368,69 @@ def test_prose_with_unflagged_raised_digit_keeps_warning_instead_of_flattening()
         doc.update_stream(
             ref, b"/Span << /ActualText <FEFF" + encoded + b"> >> BDC\n" + doc.xref_stream(ref) + b"\nEMC"
         )
-        page.insert_text((45.5, 100), "about 10")
-        w = pdf.get_text_length("about 10")
-        page.insert_text((45.5 + w, 96), "4", fontsize=7)
-        page.insert_text((45.5 + w + 5, 100), " people")
+        page.insert_text((45.5, 100), lead)
+        w = pdf.get_text_length(lead)
+        page.insert_text((45.5 + w, 96), raised, fontsize=7)
+        rw = pdf.get_text_length(raised, fontsize=7)
+        page.insert_text((45.5 + w + rw + 1, 100), after)
         raw = doc.tobytes()
 
     res = extract(raw, profile="reading").pages[0]
-    assert "104" not in res.text or res.warnings
+    assert bad not in res.text or res.warnings
+
+
+def test_mixed_math_and_unflagged_prose_superscript_keeps_warning():
+    encoded = "\x04".encode("utf-16-be").hex().encode("ascii")
+    # Case A: α² > 0 and about 10⁴ people
+    with pdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((40, 95), "1", fontsize=6)
+        ref = page.get_contents()[-1]
+        doc.update_stream(
+            ref, b"/Span << /ActualText <FEFF" + encoded + b"> >> BDC\n" + doc.xref_stream(ref) + b"\nEMC"
+        )
+        page.insert_text((45.5, 100), "α", fontname="japan")
+        page.insert_text((56.5, 96), "2", fontsize=7)
+        page.insert_text((60.5, 100), " > 0 and about 10")
+        w = pdf.get_text_length(" > 0 and about 10")
+        page.insert_text((60.5 + w, 96), "4", fontsize=7)
+        page.insert_text((60.5 + w + 5, 100), " people")
+        raw_a = doc.tobytes()
+    res_a = extract(raw_a, profile="reading").pages[0]
+    assert "104" not in res_a.text or res_a.warnings
+
+    # Case B: about 10⁴ and α > 0
+    with pdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((40, 95), "1", fontsize=6)
+        ref = page.get_contents()[-1]
+        doc.update_stream(
+            ref, b"/Span << /ActualText <FEFF" + encoded + b"> >> BDC\n" + doc.xref_stream(ref) + b"\nEMC"
+        )
+        page.insert_text((45.5, 100), "about 10")
+        w = pdf.get_text_length("about 10")
+        page.insert_text((45.5 + w, 96), "4", fontsize=7)
+        page.insert_text((45.5 + w + 5, 100), " and ")
+        w2 = pdf.get_text_length(" and ")
+        page.insert_text((45.5 + w + 5 + w2, 100), "α", fontname="japan")
+        page.insert_text((45.5 + w + 16 + w2, 100), " > 0")
+        raw_b = doc.tobytes()
+    res_b = extract(raw_b, profile="reading").pages[0]
+    assert "104" not in res_b.text or res_b.warnings
+
+
+def test_line_never_attaches_leading_note_to_itself():
+    with pdf.open() as doc:
+        page = doc.new_page()
+        encoded = "\x04".encode("utf-16-be").hex().encode("ascii")
+        page.insert_text((100, 94), "9", fontsize=6)
+        ref = page.get_contents()[-1]
+        doc.update_stream(
+            ref, b"/Span << /ActualText <FEFF" + encoded + b"> >> BDC\n" + doc.xref_stream(ref) + b"\nEMC"
+        )
+        page.insert_text((95, 100), ".", fontsize=16)
+        page.insert_text((90, 100), "(", fontsize=11)
+        page.insert_text((85, 100), ",", fontsize=11)
+        raw = doc.tobytes()
+    res = extract(raw, profile="reading").pages[0]
+    assert "⁹" in res.text or res.warnings
