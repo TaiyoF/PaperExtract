@@ -97,7 +97,7 @@ class _Formulas:
         # A fraction bar is stronger evidence than the text order, especially where
         # a denominator and the next inline expression share a PDF text block.
         em = self.em
-        fractions, top_gaps = {}, {}
+        fractions = {}
         for path in self.page.get_cdrawings():
             x, y, right, end = path["rect"]
             if not (end - y < em * 0.12 and em * 0.3 < right - x < em * 14):
@@ -119,7 +119,6 @@ class _Formulas:
             top = min(tops, key=lambda f: abs(f.bottom - y), default=None)
             if top is None:
                 continue
-            top_gaps[id(top)] = min(top_gaps.get(id(top), inf), abs(top.bottom - y))
             bottoms = (
                 f
                 for f in self.math
@@ -129,16 +128,24 @@ class _Formulas:
                 and _within(f, x, right, em * 0.25)
             )
             bottom = min(bottoms, key=lambda f: abs(f.y - y), default=None)
-            if bottom and "=" not in bottom.text:
+            if bottom and "=" not in bottom.text and not self._mixed_below(x, right, y, bottom):
                 fractions[id(top)] = _Fraction(top, bottom, x, right, y)
-        # A lower operand fused to prose may be missing from the math rows.
-        # Never borrow the next numerator when it sits closer to its own bar,
-        # even if that next bar has no independent denominator either.
-        return {
-            key: pair
-            for key, pair in fractions.items()
-            if abs(pair.bottom.y - pair.y) <= top_gaps.get(id(pair.bottom), inf)
-        }
+        return fractions
+
+    def _mixed_below(self, x, right, y, bottom):
+        # MuPDF can fuse the lower operand with the prose to its right. If
+        # that line already occupies the space under this bar, don't use a
+        # symbol from below it. A second horizontal stroke is not evidence.
+        if _middle(bottom) - y < 0.46 * self.em:
+            return False
+        return any(
+            x - 0.25 * self.em <= line.x < (x + right) / 2
+            and line.right > right
+            and line.y <= y < line.bottom
+            and abs(_middle(line) - y) < 0.46 * self.em
+            and line.bottom > bottom.y
+            for line in self.texts
+        )
 
     def _unused(self, lines):
         # Stay lazy. Callers may use a line up while they are still reading the rest.
@@ -253,7 +260,7 @@ class _Formulas:
                 other.x < pair.right
                 and other.right > pair.x
                 and _middle(other) < pair.y
-                and other.bottom > top.y
+                and other.bottom > top.y - 0.25 * top.size
                 and (_middle(other) >= host.y or other.size < top.size)
             ):
                 return False

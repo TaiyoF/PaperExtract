@@ -176,11 +176,83 @@ def test_recovery_cannot_pull_in_an_unrelated_operator_limit():
     assert rows[1].equation and rows[1].block == operator.block and rows[2] is limit
 
 
+@pytest.mark.parametrize("inline", [False, True])
+def test_a_rule_below_the_denominator_does_not_invalidate_a_fraction(inline):
+    host, top, bottom = _lines()
+    top = replace(top, x=119, right=123, y=92, bottom=99, text="a")
+    bottom = replace(bottom, x=119, right=123, y=102, bottom=112, text="b")
+    rows = [host, top, bottom] if inline else [top, bottom]
+    with pdf.open() as doc:
+        page = doc.new_page()
+        page.draw_line((112, 100), (130, 100))
+        (original,) = reading.restore_formulas(page, rows, 10)
+        assert original.text == ("The value of " if inline else "") + r"\frac{a}{b}"
+        page.draw_line((112, 112.5), (130, 112.5))
+        assert reading.restore_formulas(page, rows, 10) == [original]
+
+
+@pytest.mark.parametrize("inline", [False, True])
+@pytest.mark.parametrize("denominator", ["b", "y+z", "123"])
+def test_pdf_stroke_order_preserves_fraction_text_sources_and_geometry(inline, denominator):
+    def rendered(bars):
+        with pdf.open() as doc:
+            page = doc.new_page()
+            if inline:
+                x = 110 - pdf.get_text_length("The value of", fontsize=10)
+                page.insert_text((x, 103.88), "The value of", fontsize=10)
+            for y in bars:
+                page.draw_line((112, y), (140, y), width=0.4)
+            for y, mark in [(98.4, "a"), (110, denominator)]:
+                w = pdf.get_text_length(mark, fontname="symb", fontsize=8)
+                page.insert_text((126 - w / 2, y), mark, fontname="symb", fontsize=8)
+            for i in range(3):
+                page.insert_text((48, 155 + 15 * i), "Other source text in this document.", fontsize=10)
+            data = doc.tobytes()
+        pg = extract(data, profile="reading", trace=True).pages[0]
+        with pdf.open(stream=data, filetype="pdf") as doc:
+            groups = []
+            assert reading.paragraphs(doc[0], set(), groups) == pg.text
+            assert pg.raw_text == doc[0].get_text()
+        return pg, groups
+
+    pg, groups = rendered([100])
+    expr = r"\frac{a}{" + denominator + "}"
+    expected = ("The value of " if inline else "") + expr
+    assert pg.text.splitlines()[0] == expected
+    (line,) = groups[0]
+    assert line.equation == (not inline)
+    assert line.expressions == ((expr,) if inline else ())
+    sources = [
+        trace["original"][slice(*span["source"])]
+        for trace in (block["trace"] for block in pg.blocks)
+        for span in trace["spans"]
+        if span["output"] == [0, len(expected)]
+    ]
+    assert Counter(sources) == Counter((["The value of"] if inline else []) + ["a", denominator])
+    for y in (111.5, 112, 112.5, 113):
+        for bars in ([100, y], [y, 100]):
+            assert rendered(bars) == (pg, groups)
+
+
+def test_missing_denominator_cannot_take_a_letter_from_an_unrelated_next_row():
+    host, top, _ = _lines()
+    top = replace(top, x=121, right=123.5)
+    merged = reading.Line(113, 93, 210, 108, "12345678 remains", 10, 0, 2)
+    below = reading.Line(120, 104.25, 126, 117, "x", 10, 0, 3, math=True)
+    with pdf.open() as doc:
+        page = doc.new_page()
+        page.draw_line((112, 100), (132.5, 100))
+        result = reading.restore_formulas(page, [host, top, merged, below], 10)
+    assert result[-1] is below
+    assert all(r"\frac" not in row.text for row in result)
+
+
 @pytest.mark.parametrize(
     "parts",
     [
         [(120, 98.4, "a", "symb", 5), (128, 98.4, "+", "symb", 5), (136, 98.4, "b", "symb", 5)],
         [(130.75, 95.6, "2", "symb", 3.5), (128, 98.4, "3", "symb", 5)],
+        [(130.75, 92.0, "2", "symb", 3.5), (128, 98.4, "3", "symb", 5)],
         [(134, 98.4, "3", "symb", 5), (128, 98.4, "2", "symb", 5), (122, 98.4, "1", "symb", 5)],
         [(120, 98.4, "a", "helv", 5), (128, 98.4, "+", "symb", 5), (136, 98.4, "b", "helv", 5)],
     ],
