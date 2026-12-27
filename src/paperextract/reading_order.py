@@ -128,13 +128,20 @@ def access_strip(line, width):
     )
 
 
+def _beside(line, candidates, padding):
+    return any(m.y - padding <= line.bottom and line.y <= m.bottom + padding for m in candidates)
+
+
 def margin_column_order(rows, width):
     """Separate narrow left/right margin-note columns from an asymmetric main body."""
-    if sum(bool(re.search(r"(?:\s*[.．]){4,}|[…‥・･·]{4,}", l.text)) for l in rows) >= 3 or any(
-        TOC_HEAD.fullmatch(l.text.strip()) for l in rows
-    ):
-        return None
-    wide = [l for l in rows if l.right - l.x >= width * 0.42 and not l.equation]
+    wide = []
+    leaders = 0
+    for line in rows:
+        leaders += bool(re.search(r"(?:\s*[.．]){4,}|[…‥・･·]{4,}", line.text))
+        if leaders >= 3 or TOC_HEAD.fullmatch(line.text.strip()):
+            return None
+        if line.right - line.x >= width * 0.42 and not line.equation:
+            wide.append(line)
     if len(wide) < 4:
         return None
     lefts = sorted(l.x for l in wide)
@@ -146,57 +153,32 @@ def margin_column_order(rows, width):
     body_top = min(l.y for l in wide)
     body_bottom = max(l.bottom for l in wide)
     gutter = max(6.0, width * 0.012)
+    left, right = [], []
+    for line in rows:
+        if line.right - line.x <= width * 0.25 and not EQUATION_NO.match(line.text):
+            if line.right <= body_left - gutter:
+                left.append(line)
+            if line.x >= body_right + gutter:
+                right.append(line)
+
     margins = []
-    for side in ("left", "right"):
+    for side, candidates in (("left", left), ("right", right)):
+        if not candidates or not any(body_top - 20 <= m.y <= body_bottom + 20 for m in candidates):
+            continue
         if side == "right":
-            cand = [
-                l
-                for l in rows
-                if l.x >= body_right + gutter
-                and l.right - l.x <= width * 0.25
-                and not EQUATION_NO.match(l.text)
-            ]
-            if not cand:
+            if all(parse_toc_folio(m.text) for m in candidates):
                 continue
-            cand_edge = min(l.x for l in cand)
-            cand_ids = {id(l) for l in cand}
-            if any(
-                id(l) not in cand_ids
-                and l.right > cand_edge - gutter
-                and l.x < cand_edge
-                and any(m.y - 12 <= l.bottom and l.y <= m.bottom + 12 for m in cand)
-                for l in rows
-            ):
-                continue
+            stop = min(m.x for m in candidates)
+            start = stop - gutter
         else:
-            cand = [
-                l
-                for l in rows
-                if l.right <= body_left - gutter
-                and l.right - l.x <= width * 0.25
-                and not EQUATION_NO.match(l.text)
-            ]
-            if not cand:
-                continue
-            cand_edge = max(l.right for l in cand)
-            cand_ids = {id(l) for l in cand}
-            if any(
-                id(l) not in cand_ids
-                and l.x < cand_edge + gutter
-                and l.right > cand_edge
-                and any(m.y - 12 <= l.bottom and l.y <= m.bottom + 12 for m in cand)
-                for l in rows
-            ):
-                continue
-        if not any(body_top - 20 <= m.y <= body_bottom + 20 for m in cand):
+            start = max(m.right for m in candidates)
+            stop = start + gutter
+        # A margin line cannot cross the open gutter bounded by its own edge.
+        if any(line.right > start and line.x < stop and _beside(line, candidates, 12) for line in rows):
             continue
-        if side == "right" and all(parse_toc_folio(m.text) for m in cand):
-            continue
-        # Do not split the rightmost column of a wide table into margin notes:
-        # require at least one margin candidate to sit beside a wide prose line.
-        if not any(any(m.y - 20 <= w.bottom and w.y <= m.bottom + 20 for w in wide) for m in cand):
-            continue
-        margins.extend(cand)
+        # Reject a table column with no wide prose line beside it.
+        if any(_beside(line, candidates, 20) for line in wide):
+            margins.extend(candidates)
     if not margins:
         return None
     margin_ids = {id(l) for l in margins}
@@ -204,10 +186,26 @@ def margin_column_order(rows, width):
     return single_column(main_rows) + [(3, l) for _, l in single_column(margins)]
 
 
+def _separate_strips(rows, width):
+    body, strips = [], []
+    for line in rows:
+        (strips if access_strip(line, width) else body).append(line)
+    return body, strips
+
+
+def _columns(body, width):
+    ordered = column_order(body, width)
+    margin = margin_column_order(body, width) if all(col == 0 for col, _ in ordered) else None
+    return ordered, margin
+
+
 def article_order(page, rows, margin_split=None):
+    body, strips = _separate_strips(rows, page.cropbox.width)
+    return _article_order(page, body, strips, margin_split)
+
+
+def _article_order(page, body, strips, margin_split=None, ordered=None):
     width = page.cropbox.width
-    strips = [l for l in rows if access_strip(l, width)]
-    body = [l for l in rows if not access_strip(l, width)]
     # A title page can have a narrow publisher sidebar beside a much wider abstract.
     if page.number < 2:
         edge = next(
@@ -231,9 +229,8 @@ def article_order(page, rows, margin_split=None):
         main_rows, side_rows = margin_split
         ordered = single_column(main_rows) + [(3, l) for _, l in single_column(side_rows)]
         return ordered + [(4, l) for l in strips]
-    ordered = column_order(body, width)
-    if all(col == 0 for col, _ in ordered):
-        asymmetric = margin_column_order(body, width)
+    if ordered is None:
+        ordered, asymmetric = _columns(body, width)
         if asymmetric is not None:
             ordered = asymmetric
     return ordered + [(4, l) for l in strips]
@@ -634,3 +631,43 @@ def toc_paragraphs(page, order, typical, notes):
         groups.append(cells)
     collect_body(rows[end:])
     return parts, groups, toc
+
+
+def assemble_paragraphs(page, rows, groups, toc, restore_formulas):
+    """Group nonempty positioned lines using the host reader's formula reconstruction."""
+    sizes = Counter()
+    for line in rows:
+        sizes[line.size] += len(line.text)
+    typical = sizes.most_common(1)[0][0]
+    crop = page.cropbox
+    body, strips = _separate_strips(rows, crop.width)
+    ordered, margin = _columns(body, crop.width)
+    if margin is not None:
+        main = restore_formulas(page, [line for col, line in margin if col == 0], typical)
+        side = restore_formulas(page, [line for col, line in margin if col == 3], typical)
+        rows = main + side + strips
+        order = article_order(page, rows, (main, side))
+    else:
+        restored = restore_formulas(page, rows, typical)
+        # Both readers return their input unchanged when there are no formulas.
+        # A new list may have new text or coordinates, so classify it again.
+        if restored is rows:
+            order = _article_order(page, body, strips, ordered=ordered)
+        else:
+            order = article_order(page, restored)
+        rows = restored
+    notes = {
+        l.block for l in rows if l.y > crop.height * 0.65 and l.size < typical * 0.95 and NOTE.match(l.text)
+    }
+    order.sort(key=lambda pair: pair[1].block in notes)
+    parsed_toc = toc_paragraphs(page, order, typical, notes)
+    if parsed_toc is not None:
+        parts, toc_groups, toc_meta = parsed_toc
+        if groups is not None:
+            groups.extend(toc_groups)
+        if toc is not None:
+            toc.update(toc_meta)
+        return "\n\n".join(parts).replace("\u00ad", "")
+    parts = []
+    _collect_paragraphs(order, typical, notes, parts, groups)
+    return "\n\n".join(parts).replace("\u00ad", "")

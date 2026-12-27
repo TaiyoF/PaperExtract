@@ -2,7 +2,7 @@
 
 import pymupdf as pdf
 
-from paperextract import reading
+from paperextract import reading, reading_order
 
 
 def test_column_order_keeps_each_line_with_its_own_paragraph():
@@ -105,3 +105,41 @@ def test_upside_down_ocr_box_uses_the_reversed_line_origin():
         page.set_rotation(180)
         line = {"dir": (-1, 0), "spans": [{"text": "Reverse", "origin": (40, 30)}]}
         assert reading.upright(page, (10, 20, 40, 32), line) == (560, 760, 590, 772)
+
+
+def test_margin_detection_keeps_folios_on_the_right_and_rejects_a_crossed_gutter():
+    body = [reading.Line(160, y, 440, y + 10, "Text", 10, 0, i) for i, y in enumerate(range(100, 180, 20))]
+    left = reading.Line(30, 120, 90, 130, "7", 8, 0, 4)
+    right = reading.Line(480, 120, 530, 130, "8", 8, 0, 5)
+    rows = body + [left, right]
+    assert [line for col, line in reading.margin_column_order(rows, 600) if col == 3] == [left]
+    # A table cell crosses the gutter on the left. The right side is still all folios.
+    crossed = reading.Line(80, 116, 180, 126, "Cell", 10, 0, 6)
+    assert reading.margin_column_order(rows + [crossed], 600) is None
+    # A second note on the right means that side is not a column of bare page numbers.
+    note = reading.Line(480, 140, 530, 150, "Note", 8, 0, 7)
+    order = reading.margin_column_order(rows + [crossed, note], 600)
+    assert [line for col, line in order if col == 3] == [right, note]
+
+
+def test_reuse_column_order_only_until_the_text_or_geometry_changes(monkeypatch):
+    classified = []
+    original = reading_order.column_order
+
+    def classify(rows, width):
+        classified.append([line.text for line in rows])
+        return original(rows, width)
+
+    monkeypatch.setattr(reading_order, "column_order", classify)
+    with pdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((50, 100), "An ordinary paragraph.")
+        assert reading.paragraphs(page, set()) == "An ordinary paragraph."
+        assert classified == [["An ordinary paragraph."]]
+        classified.clear()
+        page = doc.new_page()
+        page.draw_line((150, 180), (200, 180))
+        page.insert_text((170, 176), "2", fontname="symb", fontsize=12)
+        page.insert_text((171, 192), "3", fontname="symb", fontsize=12)
+        body = reading.paragraphs(page, set())
+        assert classified == [["2", "3"], [body]]

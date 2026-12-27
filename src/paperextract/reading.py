@@ -1,7 +1,6 @@
 """Turn native PDF text into paragraphs. Keep physical page boundaries intact."""
 
 import re
-from collections import Counter
 from dataclasses import dataclass, replace
 
 from ._spatial import row_index
@@ -51,6 +50,7 @@ from .reading_order import (  # noqa: F401 - preserve existing imports from read
     _head_key,
     access_strip,
     article_order,
+    assemble_paragraphs,
     column_order,
     join_lines,
     join_toc_cells,
@@ -537,40 +537,4 @@ def paragraphs_from_lines(page, source_lines, groups=None, toc=None, *, margin_b
     if not rows:
         # A slide or scan may contain nothing but a number or running title.
         return page.get_text("text", flags=FLAGS).strip()
-    sizes = Counter()
-    for line in rows:
-        sizes[line.size] += len(line.text)
-    typical = sizes.most_common(1)[0][0]
-    crop = page.cropbox
-    body_pre, strips_pre = [], []
-    for line in rows:
-        (strips_pre if access_strip(line, crop.width) else body_pre).append(line)
-    pre_margin = (
-        margin_column_order(body_pre, crop.width)
-        if all(col == 0 for col, _ in column_order(body_pre, crop.width))
-        else None
-    )
-    margin_split = None
-    if pre_margin is not None:
-        main_pre = restore_formulas(page, [l for col, l in pre_margin if col == 0], typical)
-        side_pre = restore_formulas(page, [l for col, l in pre_margin if col == 3], typical)
-        margin_split = (main_pre, side_pre)
-        rows = main_pre + side_pre + strips_pre
-    else:
-        rows = restore_formulas(page, rows, typical)
-    notes = {
-        l.block for l in rows if l.y > crop.height * 0.65 and l.size < typical * 0.95 and NOTE.match(l.text)
-    }
-    order = article_order(page, rows, margin_split)
-    order.sort(key=lambda pair: pair[1].block in notes)
-    parsed_toc = toc_paragraphs(page, order, typical, notes)
-    if parsed_toc is not None:
-        parts, toc_groups, toc_meta = parsed_toc
-        if groups is not None:
-            groups.extend(toc_groups)
-        if toc is not None:
-            toc.update(toc_meta)
-        return "\n\n".join(parts).replace("\u00ad", "")
-    parts = []
-    _collect_paragraphs(order, typical, notes, parts, groups)
-    return "\n\n".join(parts).replace("\u00ad", "")
+    return assemble_paragraphs(page, rows, groups, toc, restore_formulas)
