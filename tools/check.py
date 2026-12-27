@@ -17,6 +17,10 @@ def main():
     args = parser.parse_args()
     if importlib.util.find_spec("pymupdf4llm") is None:
         parser.error("the layout extra is required; run uv run --locked --extra layout python tools/check.py")
+    if args.native:
+        import check_native
+
+        toolchain = check_native.native_environment(args.offline)
 
     env = dict(os.environ, PYTHONPATH=str(ROOT / "src"), PYTHONUTF8="1", PAPEREXTRACT_DISABLE_NATIVE="1")
 
@@ -29,7 +33,7 @@ def main():
     if args.native:
         print("Rust tests and the same Python suite with a fresh wheel", flush=True)
         # check_native verifies the module path before running the requested tests.
-        run("tools/check_native.py", "--full", *(["--offline"] if args.offline else []))
+        check_native.check(toolchain, full=True)
 
 
 if __name__ == "__main__":

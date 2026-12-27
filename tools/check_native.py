@@ -26,14 +26,11 @@ raise SystemExit(pytest.main(["-q", "-rs", "-p", "no:cacheprovider", *sys.argv[2
 """
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--offline", action="store_true", help="require cached Rust crates and maturin")
-    parser.add_argument("--full", action="store_true", help="run all Python tests with the new wheel")
-    args = parser.parse_args()
+def native_environment(offline):
+    """Resolve the same toolchain before starting either the short or full suite."""
     env = dict(os.environ, PYO3_PYTHON=sys.executable, PYTHONDONTWRITEBYTECODE="1")
     env.pop("PAPEREXTRACT_DISABLE_NATIVE", None)
-    if args.offline:
+    if offline:
         env.update(CARGO_NET_OFFLINE="true", UV_OFFLINE="1")
     search = []
     if env.get("CARGO_HOME"):
@@ -41,7 +38,13 @@ def main():
     if env.get("PAPEREXTRACT_TOOLCHAIN_BIN"):
         search.append(env["PAPEREXTRACT_TOOLCHAIN_BIN"])
     env["PATH"] = os.pathsep.join([*search, env["PATH"]])
+    missing = [tool for tool in ("cargo", "uvx", "uv") if not shutil.which(tool, path=env["PATH"])]
+    if missing:
+        raise SystemExit(f"Native checks require {', '.join(missing)}. Check PATH and CARGO_HOME.")
+    return env
 
+
+def check(env, *, full):
     def run(*command, cwd=ROOT / "native"):
         program = shutil.which(command[0], path=env["PATH"])
         if not program:
@@ -84,10 +87,18 @@ def main():
         )
         targets = (
             ["tests"]
-            if args.full
+            if full
             else ["tests/test_acceleration.py", "tests/test_grid.py", "tests/test_formula_restoration.py"]
         )
         run(sys.executable, "-IB", "-X", "utf8", "-c", CHECK, stage, *targets, cwd=ROOT)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--offline", action="store_true", help="require cached Rust crates and maturin")
+    parser.add_argument("--full", action="store_true", help="run all Python tests with the new wheel")
+    args = parser.parse_args()
+    check(native_environment(args.offline), full=args.full)
 
 
 if __name__ == "__main__":
