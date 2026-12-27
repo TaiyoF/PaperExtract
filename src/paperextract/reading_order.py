@@ -4,6 +4,7 @@ import re
 import unicodedata
 from collections import Counter
 from itertools import groupby, pairwise
+from typing import NamedTuple
 
 import pymupdf as pdf
 
@@ -455,257 +456,181 @@ def _collect_paragraphs(order, typical, notes, parts, groups):
         prev, prev_col = line, col
 
 
+class _TocRow(NamedTuple):
+    """One printed row. Only an entry has a folio, and a row of bare leaders has no title."""
+
+    col: int
+    cells: list
+    title: str
+    folio_text: str = ""
+    folio: tuple | None = None
+    dotted: bool = False
+    heading: bool = False
+
+
+def _toc_rows(order, width, typical):
+    """Collect the lines sharing a baseline, then read each printed row from left to right."""
+    printed = []
+    middle = 0
+    for col, line in order:
+        center = (line.y + line.bottom) / 2
+        if printed and printed[-1][0] == col and abs(center - middle) <= typical * 0.65:
+            printed[-1][1].append(line)
+        else:
+            printed.append((col, [line]))
+            middle = center
+    return [_toc_row(col, sorted(cells, key=lambda l: l.x), width, typical) for col, cells in printed]
+
+
+def _toc_row(col, cells, width, typical):
+    joined = " ".join(l.text for l in cells).strip()
+    if not joined:
+        return _TocRow(col, cells, "")
+    if TOC_HEAD.fullmatch(joined) and (
+        len(cells) == 1 or max(b.x - a.right for a, b in pairwise(cells)) < typical * 2.0
+    ):
+        return _TocRow(col, cells, joined, heading=True)
+    *title_cells, last = cells
+    if title_cells and (folio := parse_toc_folio(last.text)):
+        title, dotted = join_toc_cells(title_cells, typical)
+        spaced = last.x - title_cells[-1].right >= typical * 0.55 and last.right >= width * 0.45
+        # A leading section number accounts for one numeric cell; any more indicate a data table.
+        numbers = sum(bool(TOC_NUM_CELL.fullmatch(c.text.strip())) for c in title_cells)
+        allowed = 1 if re.fullmatch(r"\d+(?:\.\d+)*\.?", title_cells[0].text.strip()) else 0
+        if (dotted or spaced) and numbers <= allowed and len(TOC_WORDS.findall(title)) >= 2:
+            return _TocRow(col, cells, title, last.text.strip(), folio, dotted)
+    inline = TOC_INLINE.fullmatch(joined)
+    if inline and (folio := parse_toc_folio(inline[2])):
+        title, _ = strip_toc_leader(inline[1])
+        if len(TOC_WORDS.findall(title)) >= 2:
+            return _TocRow(col, cells, title, inline[2].strip(), folio, dotted=True)
+    title, _ = join_toc_cells(cells, typical)
+    return _TocRow(col, cells, title)
+
+
+def _mostly_ascending(numbers):
+    if len(numbers) < 3 or len(set(numbers)) < 2:
+        return False
+    return sum(a <= b for a, b in pairwise(numbers)) / (len(numbers) - 1) >= 0.78
+
+
+def _aligned_toc_entries(page, rows, typical):
+    """Return the entries whose folios line up, or none if the page is not a contents list."""
+    entries = [i for i, row in enumerate(rows) if row.folio]
+    has_header = any(row.heading for row in rows[:6])
+    minimum = 3 if has_header else 5
+    if len(entries) < minimum:
+        return []
+    edges = [(rows[i].col, round(rows[i].cells[-1].right / 4) * 4) for i in entries]
+    common = Counter(edges).most_common(2)
+    aligned = [
+        i
+        for i, (col, x) in zip(entries, edges)
+        if any(col == c and abs(x - edge) <= max(12, typical * 1.5) for (c, edge), _ in common)
+    ]
+    if len(aligned) < max(minimum, len(entries) * 0.65):
+        return []
+    dotted = sum(rows[i].dotted for i in entries)
+    return aligned if has_header or _toc_without_heading(page, rows, aligned, dotted) else []
+
+
+def _toc_without_heading(page, rows, aligned, dotted):
+    """Tell an untitled contents list from year timelines, labeled tables and body pages."""
+    folios = {"a": [], "r": []}
+    for i in aligned:
+        kind, number = rows[i].folio
+        folios[kind].append(number)
+    arabic = folios["a"]
+    if dotted < 2:
+        if arabic and all(1800 <= v <= 2150 for v in arabic):
+            return False
+        doc_pages = len(page.parent) if getattr(page, "parent", None) is not None else 0
+        if doc_pages and arabic and max(arabic) > doc_pages + 40:
+            return False
+        above = rows[max(0, aligned[0] - 4) : aligned[0]]
+        if any(not row.folio and TOC_TABLE_CAPTION.match(row.title) for row in above):
+            return False
+    if dotted < 6 and page.number >= 35:
+        return False
+    if dotted < 4 and len(aligned) < sum(bool(row.title) for row in rows) * 0.5:
+        return False
+    return dotted >= 4 or any(_mostly_ascending(numbers) for numbers in folios.values())
+
+
+def _wraps_into_next(rows, index, aligned, typical):
+    """Recognize the first line of an entry whose folio is printed on the following row."""
+    if index + 1 not in aligned:
+        return False
+    row, entry = rows[index : index + 2]
+    first, below = row.cells[0], entry.cells[0]
+    if (
+        not row.title
+        or row.folio
+        or row.heading
+        or row.col != entry.col
+        or TOC_PART.match(row.title)
+        or TOC_SECTION_START.match(entry.title)
+        or abs(first.size - below.size) > typical * 0.15
+        or first.style != below.style
+        or not 0 < below.y - first.y < typical * 2.2
+        or below.x < first.x - typical * 0.5
+    ):
+        return False
+    if index - 1 not in aligned:
+        return True
+    # Do not attach an author/subtitle line that sits closer to the previous entry than to the next.
+    gap_above = first.y - max(l.bottom for l in rows[index - 1].cells)
+    gap_below = below.y - max(l.bottom for l in row.cells)
+    return gap_below <= gap_above + typical * 0.2
+
+
+def _toc_level(title, first, left, typical):
+    if number := re.match(r"^(\d+(?:\.\d+){1,4})\.?\s", title):
+        return min(2, number[1].count("."))
+    major = TOC_MAJOR.match(title) or TOC_FRONT_BACK.match(title) or first.style & 16
+    if major or first.x <= left + typical * 0.7:
+        return 0
+    return 1 if first.x <= left + typical * 2.5 else 2
+
+
 def toc_paragraphs(page, order, typical, notes):
     """Detect printed table-of-contents spans and format only the TOC span."""
     if len(order) < 4:
         return None
-    width = page.cropbox.width
-    vrows = []
-    for col, line in order:
-        if (
-            vrows
-            and vrows[-1][0] == col
-            and abs((line.y + line.bottom) / 2 - (vrows[-1][1][0].y + vrows[-1][1][0].bottom) / 2)
-            <= typical * 0.65
-        ):
-            vrows[-1][1].append(line)
-        else:
-            vrows.append((col, [line]))
-    for _, vr in vrows:
-        vr.sort(key=lambda l: l.x)
-
-    parsed = []
-    candidates = []
-    dotted_count = 0
-    head_indices = []
-    for idx, (col, vr) in enumerate(vrows):
-        joined = " ".join(l.text for l in vr).strip()
-        if not joined:
-            parsed.append(None)
-            continue
-        is_head_row = TOC_HEAD.fullmatch(joined) and (
-            len(vr) == 1 or max(b.x - a.right for a, b in pairwise(vr)) < typical * 2.0
-        )
-        if is_head_row:
-            head_indices.append(idx)
-            parsed.append({"kind": "head", "text": joined, "lines": vr, "col": col})
-            continue
-        last = vr[-1]
-        folio = parse_toc_folio(last.text)
-        entry = None
-        if folio and len(vr) >= 2:
-            title_cells = vr[:-1]
-            prev = title_cells[-1]
-            gap = last.x - prev.right
-            title_text, has_leader = join_toc_cells(title_cells, typical)
-            if has_leader or gap >= typical * 0.55:
-                num_cells = sum(1 for c in title_cells if TOC_NUM_CELL.fullmatch(c.text.strip()))
-                bad_table = num_cells >= 2 or (
-                    num_cells == 1 and not re.fullmatch(r"\d+(?:\.\d+)*\.?", title_cells[0].text.strip())
-                )
-                if (
-                    not bad_table
-                    and len(TOC_WORDS.findall(title_text)) >= 2
-                    and (last.right >= width * 0.45 or has_leader)
-                ):
-                    entry = {
-                        "kind": "entry",
-                        "title": title_text,
-                        "folio_text": last.text.strip(),
-                        "folio": folio,
-                        "right": last.right,
-                        "x": vr[0].x,
-                        "y": vr[0].y,
-                        "bottom": max(l.bottom for l in vr),
-                        "style": vr[0].style,
-                        "dotted": has_leader,
-                        "lines": vr,
-                        "col": col,
-                    }
-        if entry is None:
-            m = TOC_INLINE.fullmatch(joined)
-            if m:
-                folio = parse_toc_folio(m[2])
-                title_text, _ = strip_toc_leader(m[1])
-                if folio and len(TOC_WORDS.findall(title_text)) >= 2:
-                    entry = {
-                        "kind": "entry",
-                        "title": title_text,
-                        "folio_text": m[2].strip(),
-                        "folio": folio,
-                        "right": last.right,
-                        "x": vr[0].x,
-                        "y": vr[0].y,
-                        "bottom": max(l.bottom for l in vr),
-                        "style": vr[0].style,
-                        "dotted": True,
-                        "lines": vr,
-                        "col": col,
-                    }
-        if entry is not None:
-            if entry["dotted"]:
-                dotted_count += 1
-            candidates.append((idx, col, round(entry["right"] / 4) * 4, entry["folio"], entry["dotted"]))
-            parsed.append(entry)
-        else:
-            cleaned, _ = join_toc_cells(vr, typical)
-            parsed.append(
-                {
-                    "kind": "other",
-                    "text": cleaned,
-                    "x": vr[0].x,
-                    "y": vr[0].y,
-                    "bottom": max(l.bottom for l in vr),
-                    "size": vr[0].size,
-                    "style": vr[0].style,
-                    "lines": vr,
-                    "col": col,
-                }
-                if cleaned
-                else None
-            )
-
-    has_header = any(i < 6 for i in head_indices)
-    if len(candidates) < (3 if has_header else 5):
+    rows = _toc_rows(order, page.cropbox.width, typical)
+    aligned = _aligned_toc_entries(page, rows, typical)
+    if not aligned:
         return None
-    edge_counts = Counter((c[1], c[2]) for c in candidates)
-    top_edges = {k for k, _ in edge_counts.most_common(2)}
-    aligned = [
-        c
-        for c in candidates
-        if any(c[1] == ec and abs(c[2] - ex) <= max(12, typical * 1.5) for ec, ex in top_edges)
-    ]
-    if len(aligned) < max(3 if has_header else 5, len(candidates) * 0.65):
-        return None
-    arabic = [c[3][1] for c in aligned if c[3][0] == "a"]
-    roman = [c[3][1] for c in aligned if c[3][0] == "r"]
-    # Reject year timelines (e.g. 1990..2025) and labeled tables on body pages without a TOC header or leaders.
-    if not has_header and dotted_count < 2:
-        if arabic and all(1800 <= v <= 2150 for v in arabic):
-            return None
-        doc_pages = len(page.parent) if getattr(page, "parent", None) is not None else 0
-        if doc_pages and arabic and max(arabic) > doc_pages + 40:
-            return None
-        first_cand = min(c[0] for c in aligned)
-        if any(
-            parsed[k] and parsed[k]["kind"] == "other" and TOC_TABLE_CAPTION.match(parsed[k]["text"])
-            for k in range(max(0, first_cand - 4), first_cand)
-        ):
-            return None
-    non_empty = sum(1 for item in parsed if item is not None)
-    if not has_header:
-        if page.number >= 35 and dotted_count < 6:
-            return None
-        if dotted_count < 4 and len(aligned) < non_empty * 0.5:
-            return None
-    mono_ok = False
-    for seq in (arabic, roman):
-        if len(seq) >= 3:
-            nondec = sum(a <= b for a, b in pairwise(seq))
-            if nondec / (len(seq) - 1) >= 0.78 and len(set(seq)) >= 2:
-                mono_ok = True
-    if not (mono_ok or dotted_count >= 4 or (has_header and (dotted_count >= 2 or len(aligned) >= 3))):
-        return None
+    start, end = aligned[0], aligned[-1] + 1
+    left = min(rows[i].cells[0].x for i in aligned)
+    aligned = set(aligned)
+    if start and _wraps_into_next(rows, start - 1, aligned, typical):
+        start -= 1
+    # Include the closest contents heading within three rows above the list.
+    start = max((i for i in range(max(0, start - 3), start) if rows[i].heading), default=start)
 
-    aligned_idx = {c[0] for c in aligned}
-    first_aligned = min(aligned_idx)
-    last_aligned = max(aligned_idx)
+    parts, groups, toc = [], [], {}
 
-    def can_merge_wrap(idx):
-        item = parsed[idx]
-        nxt = parsed[idx + 1] if idx + 1 < len(parsed) else None
-        if not (
-            item and item["kind"] == "other" and nxt and nxt["kind"] == "entry" and (idx + 1) in aligned_idx
-        ):
-            return False
-        if (
-            nxt["col"] != item["col"]
-            or TOC_PART.match(item["text"])
-            or TOC_SECTION_START.match(nxt["title"])
-            or abs(item["size"] - nxt["lines"][0].size) > typical * 0.15
-            or item["style"] != nxt["style"]
-            or not (0 < nxt["lines"][0].y - item["y"] < typical * 2.2)
-            or nxt["x"] < item["x"] - typical * 0.5
-        ):
-            return False
-        # Do not attach an author/subtitle line that sits closer to the previous entry than to the next.
-        prev_item = parsed[idx - 1] if idx > 0 else None
-        if prev_item and prev_item["kind"] == "entry" and (idx - 1) in aligned_idx:
-            gap_above = item["y"] - prev_item["bottom"]
-            gap_below = nxt["lines"][0].y - item["bottom"]
-            if gap_below > gap_above + typical * 0.2:
-                return False
-        return True
+    def collect_body(body):
+        lines = [(row.col, line) for row in body for line in row.cells]
+        _collect_paragraphs(lines, typical, notes, parts, groups)
 
-    span_start = first_aligned
-    if first_aligned > 0 and can_merge_wrap(first_aligned - 1):
-        span_start = first_aligned - 1
-    for h_idx in reversed(head_indices):
-        if h_idx < span_start and span_start - h_idx <= 3:
-            span_start = h_idx
-            break
-    span_end = last_aligned
-
-    min_x = min(parsed[i]["x"] for i in aligned_idx)
-
-    def toc_level(title, x, style):
-        num = re.match(r"^(\d+(?:\.\d+){1,4})\.?\s", title)
-        if num:
-            return min(2, num[1].count("."))
-        if TOC_MAJOR.match(title) or TOC_FRONT_BACK.match(title) or (style & 16):
-            return 0
-        if x <= min_x + typical * 0.7:
-            return 0
-        if x <= min_x + typical * 2.5:
-            return 1
-        return 2
-
-    parts = []
-    out_groups = []
-    toc_meta = {}
-    before_order = [(col, line) for col, vr in vrows[:span_start] for line in vr]
-    if before_order:
-        _collect_paragraphs(before_order, typical, notes, parts, out_groups)
-
-    i = span_start
-    while i <= span_end:
-        item = parsed[i]
-        if not item:
-            i += 1
+    collect_body(rows[:start])
+    wrapped = None
+    for index, row in enumerate(rows[start:end], start):
+        if not row.title:
             continue
-        if item["kind"] == "entry" and i in aligned_idx:
-            text = item["title"] + " " + item["folio_text"]
-            idx = len(parts)
-            parts.append(text)
-            out_groups.append(item["lines"])
-            toc_meta[idx] = {
-                "folio": item["folio_text"],
-                "level": toc_level(item["title"], item["x"], item["style"]),
-                "dotted": item["dotted"],
-            }
-            i += 1
+        if _wraps_into_next(rows, index, aligned, typical):
+            wrapped = row
             continue
-        if i < span_end and can_merge_wrap(i):
-            nxt = parsed[i + 1]
-            merged_title = join_lines(item["text"], nxt["title"])
-            text = merged_title + " " + nxt["folio_text"]
-            idx = len(parts)
-            parts.append(text)
-            out_groups.append(item["lines"] + nxt["lines"])
-            toc_meta[idx] = {
-                "folio": nxt["folio_text"],
-                "level": toc_level(merged_title, item["x"], item["style"]),
-                "dotted": nxt["dotted"],
-            }
-            i += 2
-            continue
-        text = item["text"] if item["kind"] != "entry" else (item["title"] + " " + item["folio_text"])
-        if text:
-            parts.append(text)
-            out_groups.append(item["lines"])
-        i += 1
-
-    after_order = [(col, line) for col, vr in vrows[span_end + 1 :] for line in vr]
-    if after_order:
-        _collect_paragraphs(after_order, typical, notes, parts, out_groups)
-    return parts, out_groups, toc_meta
+        title, cells = row.title, row.cells
+        if wrapped:
+            title, cells = join_lines(wrapped.title, title), wrapped.cells + cells
+            wrapped = None
+        if index in aligned:
+            level = _toc_level(title, cells[0], left, typical)
+            toc[len(parts)] = {"folio": row.folio_text, "level": level, "dotted": row.dotted}
+        parts.append(f"{title} {row.folio_text}" if row.folio else title)
+        groups.append(cells)
+    collect_body(rows[end:])
+    return parts, groups, toc
