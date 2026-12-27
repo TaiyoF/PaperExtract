@@ -358,19 +358,20 @@ def test_merged_neighbor_does_not_displace_an_independent_denominator(spacing, b
 @pytest.mark.parametrize("gap", [6.9, 7.0, 7.15, 7.5, 8.0])
 @pytest.mark.parametrize("overlay", [False, True])
 @pytest.mark.parametrize("reverse", [False, True])
-def test_extra_rule_cannot_own_the_next_wide_numerator(gap, overlay, reverse):
+@pytest.mark.parametrize("spacing, rise", [(18, 1.6), (15, 2.5), (14, 3.1), (11.5, 1.6)])
+def test_extra_rule_cannot_own_the_next_wide_numerator(gap, overlay, reverse, spacing, rise):
     expected = []
     with pdf.open() as doc:
         page = doc.new_page()
         for i, n in enumerate((8, 9, 14)):
-            y = 100 + 18 * i
+            y = 100 + spacing * i
             label = ("First value", "Next value", "Last value")[i]
             page.insert_text((108 - pdf.get_text_length(label, fontsize=10), y + 3.88), label, fontsize=10)
             digits = "12345678912345"[:n]
             width = 2.5 * n
             page.draw_line((112, y), (114 + width, y), width=0.4)
             page.draw_line((112, y + gap), (114 + width, y + gap), width=0.4, overlay=overlay)
-            marks = [(113 + (width - 2.5) / 2, y - 1.6, "1"), (113, y + 5.4, digits)]
+            marks = [(113 + (width - 2.5) / 2, y - rise, "1"), (113, y + 5.4, digits)]
             for x, baseline, mark in marks[::-1] if reverse else marks:
                 page.insert_text((x, baseline), mark, fontname="symb", fontsize=5)
             expected.append((label + " 1/" + digits, ("1/" + digits,)))
@@ -391,6 +392,28 @@ def test_extra_rule_cannot_own_the_next_wide_numerator(gap, overlay, reverse):
         if span["rule"] == "inline-formula"
     )
     assert owners == Counter({text: 3 for text, _ in expected})
+
+
+@pytest.mark.parametrize("spacing", [11, 12])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_fractional_horizontal_offset_does_not_override_closer_vertical_edges(spacing, reverse):
+    with pdf.open() as doc:
+        page = doc.new_page()
+        rows = [
+            (100, "The value of", "a+b+c", "x", 1.6, 1.2),
+            (100 + spacing, "Next value of", "2", "67", 2.5, 0),
+        ]
+        for y, label, top, lower, rise, offset in rows[::-1] if reverse else rows:
+            page.insert_text((108 - pdf.get_text_length(label, fontsize=10), y + 3.88), label, fontsize=10)
+            page.draw_line((112, y), (140, y), width=0.4)
+            for mark, baseline, center in [(top, y - rise, 126), (lower, y + 6, 126 - offset)]:
+                x = center - pdf.get_text_length(mark, fontname="symb", fontsize=7) / 2
+                page.insert_text((x, baseline), mark, fontname="symb", fontsize=7)
+        for i in range(4):
+            page.insert_text((48, 180 + 15 * i), "Other words found in this document.", fontsize=10)
+        pg = extract(doc.tobytes(), profile="reading", trace=True).pages[0]
+    assert r"The value of \frac{a+b+c}{x}" in pg.text
+    assert "Next value of 2/67" in pg.text
 
 
 @pytest.mark.parametrize("spacing", [10, 10.5, 11, 12, 14])
@@ -439,6 +462,28 @@ def test_preceding_fused_denominator_above_the_next_numerator_is_not_a_split_mar
     pg = extract(raw, profile="reading", trace=True).pages[0]
     assert "Next value of 2/67" in pg.text
     assert r"\frac{a}{2}" not in pg.text
+
+
+@pytest.mark.parametrize("mark, points, baseline", [("a", 5, 109.4), ("2", 3.5, 106.5)])
+def test_fused_piece_of_a_split_numerator_cannot_be_discarded(mark, points, baseline):
+    with pdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((48, 103.88), "First value of something", fontsize=10)
+        page.insert_text(
+            (108 - pdf.get_text_length("Next value of", fontsize=10), 114.88), "Next value of", fontsize=10
+        )
+        page.draw_line((112, 111), (144, 111), width=0.4)
+        page.insert_text((140, baseline), mark, fontname="symb", fontsize=points)
+        page.insert_text((143, 103.88), "remains here", fontsize=10)
+        page.insert_text((127, 109.4), "1", fontname="symb", fontsize=5)
+        page.insert_text((113, 116.4), "123456789012", fontname="symb", fontsize=5)
+        for i in range(4):
+            page.insert_text((48, 250 + 15 * i), "Other source text in this document.", fontsize=10)
+        data = doc.tobytes()
+    pg = extract(data, profile="reading", trace=True).pages[0]
+    assert "1/123456789012" not in pg.text
+    assert "123456789012" in pg.text
+    assert pg.text == extract(data, profile="reading").pages[0].text
 
 
 @pytest.mark.parametrize("spacing", [10, 10.5, 11, 12, 14])

@@ -119,27 +119,30 @@ class _Formulas:
             top = min(tops, key=lambda f: abs(f.bottom - y), default=None)
             if top is None:
                 continue
-            bottoms = (
+            bottoms = [
                 f
                 for f in self.math
                 if f is not top
                 and abs(f.y - y) < em * 0.45
                 and f.bottom > y + em * 0.5
                 and _within(f, x, right, em * 0.25)
-            )
-            # The next row's numerator may have the same font as this one.
-            # Prefer alignment and distance to the bar, using size only for ties.
+            ]
+            if not bottoms:
+                continue
+            # If the edge and center both point to one row, a small offset
+            # from the horizontal midpoint must not let a distant row win.
+            edge = min(bottoms, key=lambda f: abs(f.y - y))
+            center = min(bottoms, key=_middle)
             bottom = min(
-                bottoms,
+                (edge, center),
                 key=lambda f: (
                     abs(f.x + f.right - x - right) > 0.2 * em,
                     abs(f.y - y),
                     abs(_middle(f) - y),
                     abs(f.size - top.size),
                 ),
-                default=None,
             )
-            if bottom and "=" not in bottom.text and not self._mixed_below(x, right, y, top, bottom):
+            if "=" not in bottom.text and not self._mixed_below(x, right, y, top, bottom):
                 fractions[id(top)] = _Fraction(top, bottom, x, right, y)
         return fractions
 
@@ -294,8 +297,6 @@ class _Formulas:
         top = pair.top
         if top.text in _LIMIT_OPERATORS or id(top) in self.numbers or id(pair.bottom) in self.numbers:
             return False
-        if not pair.centered_on(host, self.em):
-            return False
         # Veto an incomplete numerator (including separately drawn exponents)
         # or a digit that could belong to other text above an underline.
         for other in self.rows:
@@ -313,7 +314,12 @@ class _Formulas:
                 # of this numerator even when its own center lies above it.
                 if not other.math and other.bottom > host.y:
                     ink = self._bar_ink(other, pair.x, pair.right)
-                    if ink and any(_middle(top) < (y + low) / 2 < pair.y for y, low in ink):
+                    if ink and any(
+                        _middle(top) <= (y + low) / 2 < pair.y
+                        or low - y < 0.85 * (top.bottom - top.y)
+                        and low > top.y - 0.25 * top.size
+                        for y, low in ink
+                    ):
                         return False
             if (
                 not other.math
@@ -332,7 +338,9 @@ class _Formulas:
         # never extend the search from it to neighboring prose or displays.
         missing = []
         for line in nearby:
-            candidates = self._by_denominator.get(id(line), ())
+            candidates = [
+                pair for pair in self._by_denominator.get(id(line), ()) if pair.centered_on(host, self.em)
+            ]
             if len(candidates) != 1:
                 continue
             pair = candidates[0]
@@ -341,7 +349,9 @@ class _Formulas:
             # A spurious underline can nominate the following numerator as
             # its denominator. A closer (or tied) prior owner blocks recovery.
             if any(
-                abs(pair.top.y - other.y) <= abs(pair.top.bottom - pair.y)
+                id(other.top) not in self.used
+                and id(other.top) not in self._by_denominator
+                and abs(pair.top.y - other.y) <= abs(pair.top.bottom - pair.y)
                 for other in self._by_denominator.get(id(pair.top), ())
             ):
                 continue
