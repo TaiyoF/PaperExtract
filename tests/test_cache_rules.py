@@ -75,6 +75,7 @@ def test_every_extraction_argument_has_a_cache_policy(tmp_path):
         "formulas": "auto",
         "correct_symbols": False,
         "trace": True,
+        "figures": True,
         "model_id": "test-v2",
     }
     adapters = {"recognizer": lambda png: "", "scan_recognizer": lambda png: ""}
@@ -92,7 +93,7 @@ def test_every_extraction_argument_has_a_cache_policy(tmp_path):
 
 
 def test_every_package_module_has_a_cache_policy():
-    after_extraction = {"__main__", "cli", "companions", "mathcheck", "review"}
+    after_extraction = {"__main__", "blocks", "cli", "companions", "document_blocks", "mathcheck", "review"}
     inputs = [name for names in cache.RULE_INPUTS.values() for name in names]
     assert len(inputs) == len(set(inputs))
     assert not after_extraction.intersection(inputs)

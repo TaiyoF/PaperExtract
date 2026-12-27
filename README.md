@@ -79,6 +79,30 @@ data = doc.as_dict()
 
 表や数式を抽出する場合は `.[layout]` をインストールした環境で実行します。
 
+### 本文と表をほかの文書と同じ形式で扱う
+
+`iter_blocks` は抽出済みの `Document` または `Page` を受け取り，ページごとに本文，表の行，数式候補，図候補を順に返します。PDF の再読込は行いません。
+
+```python
+from paperextract import extract, iter_blocks
+
+doc = extract("paper.pdf", tables="auto", formulas="auto", figures=True)
+for block in iter_blocks(doc):
+    if block.kind == "paragraph":
+        print(block.source.page, block.raw_text, block.text)
+    elif block.kind == "row":
+        for cell in block.cells:
+            print(block.source.table, block.source.row, cell.column, cell.text, cell.source.bbox)
+```
+
+本文は空白ページを含めて物理ページごとに 1 ブロックです。`raw_text` にページの補正前の文字列，`text` に読み順を整えた本文が入ります。引用の確認には `raw_text` を使います。表の行や認識した数式から原文を推定しません。
+
+ページ番号，ページ内の表番号，行番号，列番号は 1 から始まります。行の `source.bbox` は表全体，セルの `source.bbox` はそのセルの矩形です。座標がない場合は `None` です。空欄は空文字，罫線から横方向の結合を確認できるときは `cell.span` に列数を記録します。上の行から結合された位置にはセルを追加しません。値が少ない行では，他の行の矩形から列を判定します。列を決められない場合は `UserWarning` でページ・表・行を知らせ，その行の中での順番を返します。
+
+`figures=True` を指定すると，埋め込み画像を未確認の図候補として `page.figures` に記録します。ロゴやスキャン画像も含み，線や文字だけで描かれた図は対象外です。数式候補の `text` は認識した LaTeX，未認識なら空文字です。候補の `raw_text=None` は，対応する原文を特定できないことを示します。式番号や認識の詳細は `page.formulas` に残ります。
+
+共通形式の表示には `paperextract.document_blocks.markdown(iter_blocks(doc))` を使えます。既存の `doc.markdown` と CLI は，ページ見出し，表の列見出し，数式候補の書式を保ち，表のセルのエスケープ処理を共通形式と共有します。
+
 ## 用途別の使い方
 
 ### 元のブロックと補正後の本文を照合する

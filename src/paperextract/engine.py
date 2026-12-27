@@ -5,6 +5,7 @@ from collections import Counter
 from contextlib import ExitStack, nullcontext
 from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
+from math import isfinite
 from pathlib import Path
 from typing import NamedTuple
 
@@ -256,6 +257,20 @@ def _finish_page(doc, item, text, reflow_text, trace=None):
     item.text = text
 
 
+def _image_regions(doc, pages):
+    """Record placed images in original coordinates, before layout bakes in rotation."""
+    for item in pages:
+        item.figures = []
+        try:
+            bounds = pdf.Rect(0, 0, item.width, item.height)
+            for image in doc[item.number - 1].get_image_info():
+                box = image["bbox"]
+                if all(map(isfinite, box)) and bounds.intersects(pdf.Rect(box)):
+                    item.figures.append({"bbox": list(box), "source": "pdf-image", "verified": False})
+        except (RuntimeError, ValueError, TypeError, KeyError, ArithmeticError) as exc:
+            item.warnings.append(f"figures: {type(exc).__name__}")
+
+
 def _layout(doc, pages, table_mode, formula_mode, recognizer):
     table_set, equation_set = set(), set()
     for i, pg in enumerate(pages):
@@ -343,6 +358,7 @@ def extract(
     scan_recognizer: Recognizer | None = None,
     companions: tuple[Path | str, ...] = (),
     trace: bool = False,
+    figures: bool = False,
 ) -> Document:
     """Read a local PDF. Opt into table/formula detection or a local OCR callback.
 
@@ -350,6 +366,7 @@ def extract(
     processes. Both recognition callbacks receive PNG bytes and return text.
     With trace=True, each text block records its original text and source/output
     spans. Offsets count Unicode code points within the block and page respectively.
+    figures=True records embedded image locations as unverified figure candidates.
     """
     if profile not in ("auto", "reading", "native"):
         raise ValueError("profile must be auto, reading or native")
@@ -381,6 +398,8 @@ def extract(
     }
     if trace:
         options["trace"] = True
+    if figures:
+        options["figures"] = True
     engine = engine_id()
     if scan_ocr != "off":
         engine["scan_ocr"] = _installed("winrt-Windows.Media.Ocr")
@@ -406,6 +425,8 @@ def extract(
             if corrected:
                 doc = stack.enter_context(pdf.open(stream=corrected, filetype="pdf"))
         pages = _extract_pages(doc, original, profile, trace=trace)
+        if figures:
+            _image_regions(original, pages)
         fill_scans(doc, pages, scan_ocr, scan_recognizer)
         _layout(doc, pages, tables, formulas, recognizer)
     result = Document(digest, engine, options, pages, changes, warnings)

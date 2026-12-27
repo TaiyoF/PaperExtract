@@ -1,9 +1,9 @@
 """Data crossing the CLI boundary uses UTF-8, PDF points and physical page numbers."""
 
-import html
-import re
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
+
+from .document_blocks import markdown_cell as _md_cell
 
 SCHEMA = 1
 
@@ -25,6 +25,7 @@ class Page:
     review_text: str | None = None
     scan: dict | None = None
     supplements: list[dict] = field(default_factory=list)
+    figures: list[dict] | None = None
 
     def markdown(self):
         # Keep candidates separate: source quotation offsets belong only to text.
@@ -81,11 +82,6 @@ class Page:
         return "\n".join(lines)
 
 
-def _md_cell(value):
-    value = html.escape(value or "", quote=False).replace("\\", "\\\\").replace("|", "\\|")
-    return re.sub(r"[\r\n]+", "<br>", value)
-
-
 @dataclass
 class Document:
     sha256: str
@@ -116,6 +112,8 @@ class Document:
         result["text_sha256"] = self.text_sha256
         line = 1
         for page in result["pages"]:
+            if page["figures"] is None:
+                del page["figures"]  # Existing JSON has no image-candidate field.
             end = line + page["text"].rstrip("\n").count("\n")
             page.update(start_line=line, end_line=end)
             line = end + 1
