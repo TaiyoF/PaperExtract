@@ -578,7 +578,9 @@ def _wraps_into_next(rows, index, aligned, typical):
     # Do not attach an author/subtitle line that sits closer to the previous entry than to the next.
     gap_above = first.y - max(l.bottom for l in rows[index - 1].cells)
     gap_below = below.y - max(l.bottom for l in row.cells)
-    return gap_below <= gap_above + typical * 0.2
+    # An unavailable (NaN) gap cannot establish that the previous entry is closer.
+    closer_to_previous = gap_below > gap_above + typical * 0.2
+    return not closer_to_previous
 
 
 def _toc_level(title, first, left, typical):

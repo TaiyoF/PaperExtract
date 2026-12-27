@@ -80,6 +80,24 @@ def test_parts_and_numbered_sections_do_not_merge_into_wrapped_entries(before, t
     assert list(toc) == [1, 3, 4]
 
 
+def test_unknown_gap_above_a_wrapped_title_does_not_shift_the_entry_indices():
+    printed = [
+        (80, 90, "Contents"),
+        (110, float("nan"), "Introduction ...... 1"),
+        (150, 160, "A wrapped"),
+        (164, 174, "title ...... 5"),
+        (190, 200, "References ...... 10"),
+    ]
+    order = [
+        (0, reading.Line(60, y, 540, bottom, text, 10, 0, i)) for i, (y, bottom, text) in enumerate(printed)
+    ]
+    with pdf.open() as doc:
+        parts, groups, toc = reading.toc_paragraphs(doc.new_page(), order, 10, set())
+    assert parts == ["Contents", "Introduction 1", "A wrapped title 5", "References 10"]
+    assert [line.block for line in groups[2]] == [2, 3]
+    assert list(toc) == [1, 2, 3]
+
+
 @pytest.mark.parametrize(
     "rows",
     [

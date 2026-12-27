@@ -148,7 +148,7 @@ def test_off_axis_result_is_not_part_of_the_fraction():
 
 
 def test_nonfinite_baseline_preserves_the_ordered_display_scan():
-    # A NaN interrupts the sorted run. The scan still starts at its first member.
+    # A NaN interrupts the sorted run. Keep the subsequent symbol in this display.
     rows = [
         reading.Line(x, y, right, bottom, value, 6, 0, i, math=True)
         for i, (x, y, right, bottom, value) in enumerate(

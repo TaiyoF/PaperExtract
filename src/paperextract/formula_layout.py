@@ -16,6 +16,8 @@ def reconstruct(page, rows, em, *, display_rows, row_index=None):
 
     The line objects belong to the calling reader. A page without formula marks
     returns the original list so paragraph assembly can reuse its column layout.
+    For each first line, display_rows supplies a fresh iterable in vertical order,
+    including earlier lines at the same height. Scanning stops below the display.
     """
     math = [line for line in rows if line.math]
     if not math:
