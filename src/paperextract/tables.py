@@ -2,7 +2,7 @@
 
 import re
 import unicodedata
-from collections import Counter
+from collections import Counter, defaultdict
 from html import unescape
 
 import pymupdf as pdf
@@ -184,11 +184,15 @@ def _annotate(table):
     hist = Counter(len(r) for r in rows if len(r) >= 2)
     width = table.get("column_count") or (hist.most_common(1)[0][0] if hist else 0)
     table["column_count"] = width
+    ruled = table.get("method") == "rules"
     # A label is a candidate only. Keep group headings and individual column
     # labels separately, without filling genuinely missing numeric cells.
     header_count = 0
     for index, row in enumerate(rows):
         values = [_key(v) for v in row[1:] if v]
+        if ruled and index and row[0] and not values and any(rows[index - 1][1:]):
+            # A category label below the column headings starts the body.
+            break
         numbered_tiers = (
             index + 1 < len(rows)
             and len(row) == width
@@ -216,7 +220,12 @@ def _annotate(table):
         # Group titles can be centered above repeated subcolumns. Only spread
         # them when the same child headings really repeat across every group.
         titles = [(j, v) for j, v in enumerate(row) if j and v]
-        if i + 1 < header_count and 1 < len(titles) < width - 1 and (width - 1) % len(titles) == 0:
+        if (
+            not ruled
+            and i + 1 < header_count
+            and 1 < len(titles) < width - 1
+            and (width - 1) % len(titles) == 0
+        ):
             child = rows[i + 1][1:]
             step = (width - 1) // len(titles)
             if (
@@ -231,7 +240,14 @@ def _annotate(table):
                 headings[j].append(label)
             elif j and i + 1 < header_count and len(rows[i + 1]) == width and rows[i + 1][j]:
                 # Carry a spanning group heading only over child labels.
-                parent = next((row[k] for k in range(j - 1, 0, -1) if row[k]), None)
+                if ruled:
+                    # None is the covered part of a merged cell. An explicit
+                    # empty string starts a separate cell and stops the span.
+                    if label is not None:
+                        continue
+                    parent = next((row[k] for k in range(j - 1, 0, -1) if row[k] is not None), None)
+                else:
+                    parent = next((row[k] for k in range(j - 1, 0, -1) if row[k]), None)
                 if parent:
                     headings[j].append(parent)
     table["column_headers"] = headings
@@ -368,6 +384,59 @@ def _separate_stubs(table, collapsed):
     return len(matches) >= 2
 
 
+def _preserves_grid(ruled, inferred):
+    """Prefer explicit blanks and merged headings when the ink agrees cell for cell.
+
+    A collapsed row can score *higher* because _supported requires non-empty
+    cells. A border is useful only if it preserves every printed value in place.
+    """
+    if (
+        ruled["method"] != "rules"
+        or ruled["irregular"]
+        or inferred["method"] != "coordinates"
+        or not inferred["irregular"]
+        or inferred["orientation"]
+    ):
+        return False
+    rows = ruled["rows"]
+    if (
+        len(rows[0]) != max(map(len, inferred["rows"]))
+        or len(rows) > len(inferred["rows"])
+        or not any(not value for row in rows for value in row)
+        or not all(map(any, rows))
+        or not all(map(any, zip(*rows, strict=True)))
+    ):
+        return False
+    cells = defaultdict(list)
+    for row, boxes in zip(rows, ruled["cell_boxes"], strict=True):
+        for value, box in zip(row, boxes, strict=True):
+            if value and not box:
+                return False
+            if value:
+                cells[value].append(pdf.Rect(box))
+    for row, boxes in zip(inferred["rows"], inferred["cell_boxes"], strict=True):
+        for value, box in zip(row, boxes, strict=True):
+            if not value:
+                continue
+            if not box:
+                return False
+            # A font's ascenders/descenders can cross a horizontal rule in
+            # closely spaced rows. Keep the full width and the vertical center.
+            x0, y0, x1, y1 = box
+            middle = (y0 + y1) / 2
+            matches = [
+                cell
+                for cell in cells[value]
+                if cell.x0 <= x0 < x1 <= cell.x1
+                and cell.y0 < middle < cell.y1
+                and min(y1, cell.y1) - max(y0, cell.y0) > 0.75 * (y1 - y0) > 0
+            ]
+            if len(matches) != 1:
+                return False
+            cells[value].remove(matches[0])
+    return not any(cells.values())
+
+
 def _bordered_regions(page, lines, native):
     """Recover an otherwise missed ruled table adjoining a numbered caption.
 
@@ -468,6 +537,10 @@ def select_tables(page, chunk, warnings):
         score, best = max(scored, key=lambda pair: (pair[0], len(pair[1]["supported_rows"])))
         for count, candidate in scored:
             if count and _separate_stubs(candidate, best):
+                score, best = count, candidate
+                break
+        for count, candidate in scored:
+            if count and _preserves_grid(candidate, best):
                 score, best = count, candidate
                 break
         if score == 0:

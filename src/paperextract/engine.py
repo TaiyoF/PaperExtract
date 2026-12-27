@@ -5,7 +5,9 @@ from collections import Counter
 from contextlib import ExitStack, nullcontext
 from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
+from math import isfinite
 from pathlib import Path
+from typing import NamedTuple
 
 import pymupdf as pdf
 
@@ -20,6 +22,7 @@ from .tables import _EXPONENTS, CAPTION, repeated_columns, select_tables
 
 _KANA = re.compile(r"[\u3041-\u3096\u30a1-\u30fa]")
 _MATH_LINE = re.compile(r"(?m)^[^\n]{0,90}[=＝][^\n]{0,90}[（(]\d{1,3}[)）]\s*$")
+_STACKED = re.compile(r"η²\s*p(?=\s*[=<>≤≥])")
 
 
 def _installed(dist):
@@ -121,10 +124,21 @@ def _stats_order(text, details=None, *, stacked=None):
     if "η²" not in text or (stacked is None and details is None):
         return text
     found = _stacked_count(details) if stacked is None else stacked
-    pattern = r"η²\s*p(?=\s*[=<>≤≥])"
-    if found and len(re.findall(pattern, text)) == found:
-        return re.sub(pattern, "ηₚ²", text)
+    if found and len(_STACKED.findall(text)) == found:
+        return _STACKED.sub("ηₚ²", text)
     return text
+
+
+class _NativePage(NamedTuple):
+    """One page's evidence, with each block beside the text it adds to the body.
+
+    The body text can restore a superscript that the block's own text lacks.
+    Pairs keep the two together without a second lookup by list position.
+    """
+
+    page: Page
+    body: list[tuple[dict, str]]
+    stacked: int
 
 
 def _native_page(page, original):
@@ -137,25 +151,24 @@ def _native_page(page, original):
     source = original.get_text("text", sort=False, textpage=textpage if same_text else None)
     details = {block["number"]: block for block in page.get_text("dict", textpage=textpage)["blocks"]}
     del textpage
-    blocks, powers = [], {}
+    body = []
     for b in raw:
         if b[6] != 0:
             continue
         detail = details.get(b[5], {})
         directions = dict.fromkeys(tuple(line["dir"]) for line in detail.get("lines", []))
-        blocks.append(
-            {
-                "number": b[5],
-                "bbox": list(b[:4]),
-                "text": b[4],
-                "directions": [list(v) for v in directions],
-                "margin": False,
-            }
-        )
+        block = {
+            "number": b[5],
+            "bbox": list(b[:4]),
+            "text": b[4],
+            "directions": [list(v) for v in directions],
+            "margin": False,
+        }
         restored = _powers(b[4], detail)
-        if restored != b[4]:
-            powers[len(blocks) - 1] = restored
-    stacked = _stacked_count(details) if any("η" in b["text"] for b in blocks) else 0
+        # Share the source string unless it changed. A long document would
+        # otherwise hold most of its text twice until the second pass.
+        body.append((block, restored if restored != b[4] else b[4]))
+    stacked = _stacked_count(details) if any("η" in block["text"] for block, _ in body) else 0
     result = Page(
         page.number + 1,
         page.get_label(),
@@ -165,46 +178,54 @@ def _native_page(page, original):
         "native",
         source,
         "",
-        blocks,
+        [block for block, _ in body],
     )
-    return result, powers, stacked
+    return _NativePage(result, body, stacked)
 
 
-def _extract_pages(doc, original, profile):
+def _extract_pages(doc, original, profile, *, trace=False):
     """Count recurring margins while parsing the native text once per page.
 
-    Only the output blocks and sparse corrections survive the first pass.
+    Only the output blocks and their body text survive the first pass.
     Keep MuPDF pages, span dictionaries and text pages out of document-wide state.
     """
     markers = Counter()
     kana = chars = 0
     pending = []
     for page in doc:
-        row = _native_page(page, page if doc is original else original[page.number])
-        item, _, _ = row
-        pending.append(row)
+        native = _native_page(page, page if doc is original else original[page.number])
+        item = native.page
+        pending.append(native)
         markers.update({key for b in item.blocks for key in _margin_keys(b, item.height, page.number)})
         if profile == "auto":
             for b in item.blocks:
                 chars += len(b["text"])
                 kana += len(_KANA.findall(b["text"]))
     use_reader = profile == "reading" or (profile == "auto" and kana >= 3 and kana * 50 >= chars)
+    if trace:
+        from .trace import PageTrace
+
     pages = []
-    for item, powers, stacked in pending:
-        body = []
-        for index, block in enumerate(item.blocks):
+    for item, body, stacked in pending:
+        kept = []
+        for block, text in body:
             block["margin"] = any(
                 markers[key] >= 3 for key in _margin_keys(block, item.height, item.number - 1)
             )
             if not block["margin"]:
-                body.append(powers.get(index, block["text"]))
-        text = _stats_order("".join(body), stacked=stacked)
-        _finish_page(doc, item, text, use_reader and (profile == "reading" or _KANA.search(item.raw_text)))
+                kept.append(text)
+        audit = PageTrace() if trace else None
+        text = _stats_order("".join(kept), stacked=stacked)
+        reader = use_reader and (profile == "reading" or _KANA.search(item.raw_text))
+        _finish_page(doc, item, text, reader, audit)
+        if audit is not None:
+            source = original[item.number - 1] if doc is not original else None
+            audit.finish(item, body, source, text, _STACKED)
         pages.append(item)
     return pages
 
 
-def _finish_page(doc, item, text, reflow_text):
+def _finish_page(doc, item, text, reflow_text, trace=None):
     warnings, source = item.warnings, item.raw_text
     if not text.strip() and source.strip():
         # Leave the body empty but retain the page and its raw blocks in the evidence.
@@ -212,7 +233,7 @@ def _finish_page(doc, item, text, reflow_text):
     if reflow_text:
         try:
             omitted = {b["number"] for b in item.blocks if b["margin"]}
-            value, kind = reflow(doc[item.number - 1], omitted)
+            value, kind = reflow(doc[item.number - 1], omitted, trace=trace)
             if value.strip():
                 text = re.sub(r"\n{3,}", "\n\n", _plain(value)).strip()
                 item.method = kind
@@ -234,6 +255,20 @@ def _finish_page(doc, item, text, reflow_text):
     if "\ufffd" in text or re.search(r"[\x01-\x08\x0b\x0e-\x1f\ue000-\uf8ff]|ð\d+Þ", text):
         warnings.append("check-glyphs")
     item.text = text
+
+
+def _image_regions(doc, pages):
+    """Record placed images in original coordinates, before layout bakes in rotation."""
+    for item in pages:
+        item.figures = []
+        try:
+            bounds = pdf.Rect(0, 0, item.width, item.height)
+            for image in doc[item.number - 1].get_image_info():
+                box = image["bbox"]
+                if all(map(isfinite, box)) and bounds.intersects(pdf.Rect(box)):
+                    item.figures.append({"bbox": list(box), "source": "pdf-image", "verified": False})
+        except (RuntimeError, ValueError, TypeError, KeyError, ArithmeticError) as exc:
+            item.warnings.append(f"figures: {type(exc).__name__}")
 
 
 def _layout(doc, pages, table_mode, formula_mode, recognizer):
@@ -322,11 +357,16 @@ def extract(
     scan_ocr: str = "off",
     scan_recognizer: Recognizer | None = None,
     companions: tuple[Path | str, ...] = (),
+    trace: bool = False,
+    figures: bool = False,
 ) -> Document:
     """Read a local PDF. Opt into table/formula detection or a local OCR callback.
 
     Do not share a PyMuPDF document across threads. For parallel work use separate
     processes. Both recognition callbacks receive PNG bytes and return text.
+    With trace=True, each text block records its original text and source/output
+    spans. Offsets count Unicode code points within the block and page respectively.
+    figures=True records embedded image locations as unverified figure candidates.
     """
     if profile not in ("auto", "reading", "native"):
         raise ValueError("profile must be auto, reading or native")
@@ -356,6 +396,10 @@ def extract(
         "model_id": model_id,
         "scan_ocr": "custom" if scan_recognizer is not None else scan_ocr,
     }
+    if trace:
+        options["trace"] = True
+    if figures:
+        options["figures"] = True
     engine = engine_id()
     if scan_ocr != "off":
         engine["scan_ocr"] = _installed("winrt-Windows.Media.Ocr")
@@ -380,7 +424,9 @@ def extract(
                 corrected, changes, warnings = corrected_bytes(scratch)
             if corrected:
                 doc = stack.enter_context(pdf.open(stream=corrected, filetype="pdf"))
-        pages = _extract_pages(doc, original, profile)
+        pages = _extract_pages(doc, original, profile, trace=trace)
+        if figures:
+            _image_regions(original, pages)
         fill_scans(doc, pages, scan_ocr, scan_recognizer)
         _layout(doc, pages, tables, formulas, recognizer)
     result = Document(digest, engine, options, pages, changes, warnings)

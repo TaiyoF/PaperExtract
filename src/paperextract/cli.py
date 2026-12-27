@@ -70,6 +70,7 @@ def main(argv=None):
     parser.add_argument("--scan-command", type=Path, help="PNG to plain text adapter, via stdin and stdout")
     parser.add_argument("--model-id", help="Version of the configured OCR adapters for caching")
     parser.add_argument("--no-symbol-fixes", action="store_true")
+    parser.add_argument("--trace", action="store_true", help="Include block-to-body spans in JSON")
     parser.add_argument(
         "--scan-ocr",
         choices=("off", "auto", "ja", "en"),
@@ -100,6 +101,8 @@ def main(argv=None):
         parser.error("Choose either --scan-command or --scan-ocr")
     if opts.review and opts.format not in ("bundle", "json"):
         parser.error("--review requires --format json or bundle")
+    if opts.trace and opts.format not in ("bundle", "json"):
+        parser.error("--trace requires --format json or bundle")
     if opts.companion and opts.format == "text":
         parser.error("Use bundle, json or markdown to see companion evidence")
     try:
@@ -120,6 +123,7 @@ def main(argv=None):
                 scan_ocr=opts.scan_ocr,
                 companions=opts.companion,
                 cache_dir=opts.cache_dir,
+                trace=opts.trace,
             )
             if opts.review:
                 from .review import review
