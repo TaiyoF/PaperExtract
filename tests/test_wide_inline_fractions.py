@@ -464,8 +464,18 @@ def test_preceding_fused_denominator_above_the_next_numerator_is_not_a_split_mar
     assert r"\frac{a}{2}" not in pg.text
 
 
-@pytest.mark.parametrize("mark, points, baseline", [("a", 5, 109.4), ("2", 3.5, 106.5), ("a", 7, 109.4)])
-def test_fused_piece_of_a_split_numerator_cannot_be_discarded(mark, points, baseline):
+@pytest.mark.parametrize(
+    "mark, points, baseline, digit_y",
+    [
+        ("a", 5, 109.4, 109.4),
+        ("2", 3.5, 106.5, 109.4),
+        ("a", 7, 109.4, 109.4),
+        ("a", 6, 109.406, 109.404),
+        ("a", 7, 109.35, 109.4),
+        ("a", 7, 109.6, 109.4),
+    ],
+)
+def test_fused_piece_of_a_split_numerator_cannot_be_discarded(mark, points, baseline, digit_y):
     with pdf.open() as doc:
         page = doc.new_page()
         page.insert_text((48, 103.88), "First value of something", fontsize=10)
@@ -473,10 +483,12 @@ def test_fused_piece_of_a_split_numerator_cannot_be_discarded(mark, points, base
             (108 - pdf.get_text_length("Next value of", fontsize=10), 114.88), "Next value of", fontsize=10
         )
         page.draw_line((112, 111), (144, 111), width=0.4)
-        x = 131 if points == 7 else 140
+        shifted = baseline != digit_y and mark == "a"
+        x = 134 if shifted else 131 if points == 7 else 140
         page.insert_text((x, baseline), mark, fontname="symb", fontsize=points)
-        page.insert_text((x + (4.42 if points == 7 else 3), 103.88), "remains here", fontsize=10)
-        page.insert_text((127, 109.4), "1", fontname="symb", fontsize=5)
+        start = 135.42 if x == 131 else 143
+        page.insert_text((start, 103.88), "remains here", fontsize=10)
+        page.insert_text((127, digit_y), "1", fontname="symb", fontsize=5)
         page.insert_text((113, 116.4), "123456789012", fontname="symb", fontsize=5)
         for i in range(4):
             page.insert_text((48, 250 + 15 * i), "Other source text in this document.", fontsize=10)

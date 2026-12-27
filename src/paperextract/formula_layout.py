@@ -328,8 +328,12 @@ class _Formulas:
                     # a split numerator was printed on a common baseline.
                     if ink:
                         original = self._bar_ink(top, pair.x, pair.right) or ()
-                        baselines = {round(base, 2) for _, _, base in original if base is not None}
-                        if any(base is not None and round(base, 2) in baselines for _, _, base in ink):
+                        baselines = {base for _, _, base in original if base is not None and base < pair.y}
+                        if any(
+                            base is not None and base < pair.y and abs(base - ref) <= 0.1 * top.size
+                            for _, _, base in ink
+                            for ref in baselines
+                        ):
                             return False
             if (
                 not other.math
