@@ -513,21 +513,22 @@ def _mostly_ascending(numbers):
 
 def _aligned_toc_entries(page, rows, typical):
     """Return the entries whose folios line up, or none if the page is not a contents list."""
-    entries = [i for i, row in enumerate(rows) if row.folio]
+    # Quantize each candidate's folio edge before rejecting short lists, as a
+    # malformed edge must still trigger the page reader's normal fallback.
+    entries = [(i, (row.col, round(row.cells[-1].right / 4) * 4)) for i, row in enumerate(rows) if row.folio]
     has_header = any(row.heading for row in rows[:6])
     minimum = 3 if has_header else 5
     if len(entries) < minimum:
         return []
-    edges = [(rows[i].col, round(rows[i].cells[-1].right / 4) * 4) for i in entries]
-    common = Counter(edges).most_common(2)
+    common = Counter(edge for _, edge in entries).most_common(2)
     aligned = [
         i
-        for i, (col, x) in zip(entries, edges)
+        for i, (col, x) in entries
         if any(col == c and abs(x - edge) <= max(12, typical * 1.5) for (c, edge), _ in common)
     ]
     if len(aligned) < max(minimum, len(entries) * 0.65):
         return []
-    dotted = sum(rows[i].dotted for i in entries)
+    dotted = sum(rows[i].dotted for i, _ in entries)
     return aligned if has_header or _toc_without_heading(page, rows, aligned, dotted) else []
 
 
@@ -601,8 +602,9 @@ def toc_paragraphs(page, order, typical, notes):
     if not aligned:
         return None
     start, end = aligned[0], aligned[-1] + 1
-    left = min(rows[i].cells[0].x for i in aligned)
     aligned = set(aligned)
+    # Preserve the index set's iteration order when a position is not finite.
+    left = min(rows[i].cells[0].x for i in aligned)
     if start and _wraps_into_next(rows, start - 1, aligned, typical):
         start -= 1
     # Include the closest contents heading within three rows above the list.

@@ -98,6 +98,16 @@ def test_unknown_gap_above_a_wrapped_title_does_not_shift_the_entry_indices():
     assert list(toc) == [1, 2, 3]
 
 
+def test_invalid_folio_edge_is_reported_even_on_a_short_list():
+    texts = ["Contents", "First ...... 1", "No title here", "Notes"]
+    order = [
+        (0, reading.Line(60, y, float("nan") if i == 1 else 540, y + 10, value, 10, 0, i))
+        for i, (y, value) in enumerate(zip(range(50, 170, 30), texts, strict=True))
+    ]
+    with pdf.open() as doc, pytest.raises(ValueError, match="NaN"):
+        reading.toc_paragraphs(doc.new_page(), order, 10, set())
+
+
 @pytest.mark.parametrize(
     "rows",
     [
