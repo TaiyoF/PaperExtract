@@ -634,7 +634,7 @@ def toc_paragraphs(page, order, typical, notes):
 
 
 def assemble_paragraphs(page, rows, groups, toc, restore_formulas):
-    """Group nonempty positioned lines using the host reader's formula reconstruction."""
+    """Group nonempty positioned lines using the formula reconstruction callback."""
     sizes = Counter()
     for line in rows:
         sizes[line.size] += len(line.text)
@@ -649,8 +649,8 @@ def assemble_paragraphs(page, rows, groups, toc, restore_formulas):
         order = article_order(page, rows, (main, side))
     else:
         restored = restore_formulas(page, rows, typical)
-        # Both readers return their input unchanged when there are no formulas.
-        # A new list may have new text or coordinates, so classify it again.
+        # The callback returns the original list only for unchanged lines.
+        # New text or coordinates require another column classification.
         if restored is rows:
             order = _article_order(page, body, strips, ordered=ordered)
         else:

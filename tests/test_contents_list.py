@@ -65,6 +65,21 @@ def test_japanese_list_stays_in_order_across_columns():
     assert [group[0].x for group in groups] == [45] * 4 + [330] * 3
 
 
+@pytest.mark.parametrize(("before", "title"), [("Part I Theory", "Design"), ("Overview text", "1 Design")])
+def test_parts_and_numbered_sections_do_not_merge_into_wrapped_entries(before, title):
+    parts, _, toc = read(
+        [
+            (80, (60, "Contents")),
+            (110, (60, "Introduction"), (530, "1")),
+            (150, (60, before)),
+            (164, (60, title + " . . . . . . ."), (530, "5")),
+            (200, (60, "References"), (530, "15")),
+        ]
+    )
+    assert parts[2:4] == [before, title + " 5"]
+    assert list(toc) == [1, 3, 4]
+
+
 @pytest.mark.parametrize(
     "rows",
     [

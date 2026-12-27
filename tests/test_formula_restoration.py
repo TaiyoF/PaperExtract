@@ -125,6 +125,39 @@ def fraction(x, top="a", bottom="b", y=100):
     return formula(x, y - 12, x + 20, top), formula(x, y + 2, x + 20, bottom)
 
 
+def test_inline_denominator_already_consumed_by_an_earlier_host():
+    rows = [
+        text(10, 12, 60, "lower line"),
+        text(10, 0, 60, "upper line"),
+        formula(61, 0, 81, "a+b"),
+        formula(61, 12, 81, "c"),
+    ]
+    result = restore(Page((61, 11, 81)), *rows)
+    assert [line.text for line in result] == ["lower line c", "upper line a+b"]
+
+
+@pytest.mark.parametrize("x,y", [(100, 17), (160, 0)])
+def test_gap_interrupts_an_equation_stack(x, y):
+    result = restore(Page(), formula(100, 0, 130, "x = y"), formula(x, y, x + 30, "u = v"))
+    assert [line.text for line in result] == ["x = y", "u = v"]
+
+
+def test_off_axis_result_is_not_part_of_the_fraction():
+    result = restore(Page((100, 30, 120)), *fraction(100, y=30), text(122, 31, 150, "= 3"))
+    assert [line.text for line in result] == [r"\frac{a}{b}", "= 3"]
+
+
+def test_nonfinite_baseline_preserves_the_ordered_display_scan():
+    # A NaN interrupts the sorted run. The scan still starts at its first member.
+    rows = [
+        reading.Line(x, y, right, bottom, value, 6, 0, i, math=True)
+        for i, (x, y, right, bottom, value) in enumerate(
+            [(92, 104, 152, 110, "x = y"), (112, float("nan"), 152, 115, "x"), (151, 98, 191, 103, "n")]
+        )
+    ]
+    assert [line.text for line in reading.restore_formulas(Page(), rows, 9)] == ["x = y x n"]
+
+
 def test_standalone_fraction_and_the_same_pair_with_its_left_hand_side():
     (alone,) = restore(Page((100, 100, 120)), *fraction(100))
     assert alone.text == r"\frac{a}{b}"
