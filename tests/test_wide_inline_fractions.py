@@ -355,6 +355,111 @@ def test_merged_neighbor_does_not_displace_an_independent_denominator(spacing, b
     assert sorted(owners) == [("a+b", first.text), ("b", first.text)]
 
 
+@pytest.mark.parametrize("gap", [6.9, 7.0, 7.15, 7.5, 8.0])
+@pytest.mark.parametrize("overlay", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_extra_rule_cannot_own_the_next_wide_numerator(gap, overlay, reverse):
+    expected = []
+    with pdf.open() as doc:
+        page = doc.new_page()
+        for i, n in enumerate((8, 9, 14)):
+            y = 100 + 18 * i
+            label = ("First value", "Next value", "Last value")[i]
+            page.insert_text((108 - pdf.get_text_length(label, fontsize=10), y + 3.88), label, fontsize=10)
+            digits = "12345678912345"[:n]
+            width = 2.5 * n
+            page.draw_line((112, y), (114 + width, y), width=0.4)
+            page.draw_line((112, y + gap), (114 + width, y + gap), width=0.4, overlay=overlay)
+            marks = [(113 + (width - 2.5) / 2, y - 1.6, "1"), (113, y + 5.4, digits)]
+            for x, baseline, mark in marks[::-1] if reverse else marks:
+                page.insert_text((x, baseline), mark, fontname="symb", fontsize=5)
+            expected.append((label + " 1/" + digits, ("1/" + digits,)))
+        for i in range(4):
+            page.insert_text((48, 155 + 15 * i), "Third paragraph with supporting text.", fontsize=10)
+        data = doc.tobytes()
+    pg = extract(data, profile="reading", trace=True).pages[0]
+    with pdf.open(stream=data, filetype="pdf") as doc:
+        groups = []
+        assert reading.paragraphs(doc[0], set(), groups) == pg.text
+        assert [
+            (line.text, line.expressions) for group in groups for line in group if line.expressions
+        ] == expected
+    owners = Counter(
+        pg.text[slice(*span["output"])]
+        for block in pg.blocks
+        for span in block["trace"]["spans"]
+        if span["rule"] == "inline-formula"
+    )
+    assert owners == Counter({text: 3 for text, _ in expected})
+
+
+@pytest.mark.parametrize("spacing", [10, 10.5, 11, 12, 14])
+@pytest.mark.parametrize("bottom_up", [False, True])
+def test_lower_numerator_is_not_an_operand_when_a_closer_denominator_exists(spacing, bottom_up):
+    with pdf.open() as doc:
+        page = doc.new_page()
+        rows = [(100, "The value of", "a+b", "45", 5.4), (100 + spacing, "Next value of", "2", "67", 6.2)]
+        for y, label, top, bottom, drop in rows[::-1] if bottom_up else rows:
+            a, b = (pdf.get_text_length(s, fontname="symb", fontsize=7) for s in (top, bottom))
+            width = max(a, b) + 2
+            page.insert_text((109 - pdf.get_text_length(label, fontsize=10), y + 3.88), label, fontsize=10)
+            if y > 100:
+                page.insert_text((113 + width, y + 3.88), "remains here", fontsize=10)
+            page.draw_line((112, y), (112 + width, y), width=0.4)
+            page.insert_text((112 + (width - b) / 2, y + drop), bottom, fontname="symb", fontsize=7)
+            page.insert_text((112 + (width - a) / 2, y - 2.5), top, fontname="symb", fontsize=7)
+        for i in range(4):
+            page.insert_text((48, 240 + 15 * i), "Other source text in this document.", fontsize=10)
+        data = doc.tobytes()
+    pg = extract(data, profile="reading", trace=True).pages[0]
+    assert "2/67" in pg.text and r"\frac{a+b}{2}" not in pg.text
+
+
+def test_preceding_fused_denominator_above_the_next_numerator_is_not_a_split_mark():
+    with pdf.open() as doc:
+        page = doc.new_page()
+        for y, host, top, bottom, gap, rise, tail, reverse in [
+            (111, "Next value of", "2", "67", 8, 2.5, "remains here", False),
+            (100, "The value of", "a", "g", 0, 1.6, "12 remains", True),
+        ]:
+            a, b = (pdf.get_text_length(s, fontname="symb", fontsize=7) for s in (top, bottom))
+            width = max(a, b) + 2
+            labels = [
+                (109 - pdf.get_text_length(host, fontsize=10), y + 3.88, host, "helv", 10),
+                (112 + width + gap, y + 3.88, tail, "helv", 10),
+                (112 + (width - b) / 2, y + 6.9, bottom, "symb", 7),
+                (112 + (width - a) / 2, y - rise, top, "symb", 7),
+            ]
+            page.draw_line((112, y), (112 + width, y), width=0.4)
+            for x, baseline, value, font, size in labels[::-1] if reverse else labels:
+                page.insert_text((x, baseline), value, fontname=font, fontsize=size)
+        for i in range(4):
+            page.insert_text((48, 240 + 15 * i), "Other source text in this document.", fontsize=10)
+        raw = doc.tobytes()
+    pg = extract(raw, profile="reading", trace=True).pages[0]
+    assert "Next value of 2/67" in pg.text
+    assert r"\frac{a}{2}" not in pg.text
+
+
+def test_several_more_distant_prior_claims_do_not_override_the_real_bar():
+    host, top, bottom = _lines()
+    prior = [
+        replace(top, text="u", block=3, y=82, bottom=88.9),
+        replace(top, text="v", block=4, y=83, bottom=90.1),
+    ]
+    for bars in [(89.2, 90.2, 100), (100, 90.2, 89.2)]:
+        with pdf.open() as doc:
+            page = doc.new_page()
+            for y in bars:
+                page.draw_line((112, y), (140.5, y), width=0.4)
+            events = []
+            result = reading.restore_formulas(
+                page, [host, bottom, *prior, top], 10, on_merge=lambda *args, sink=events: sink.append(args)
+            )
+        assert [r.text for r in result] == [r"The value of \frac{1}{x+y+z}", "u", "v"]
+        assert [[l.block for l in inputs] for _, inputs, _ in events] == [[0, 1, 2]]
+
+
 @pytest.mark.parametrize("spacing, gap", [(10, 0), (11, 5)])
 def test_a_tall_glyph_in_neighboring_prose_is_not_a_closer_denominator(spacing, gap):
     raw = _offset_rows(

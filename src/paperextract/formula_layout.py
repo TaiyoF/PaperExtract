@@ -114,8 +114,8 @@ class _Formulas:
                     and abs(f.x + f.right - x - right) < em * 0.5
                 )
             )
-            # At tight spacing the previous denominator or the next numerator
-            # can also pass the windows. Compare the edges facing this bar.
+            # At tight spacing, the preceding denominator and the next
+            # numerator can also fall in these windows.
             top = min(tops, key=lambda f: abs(f.bottom - y), default=None)
             if top is None:
                 continue
@@ -127,21 +127,37 @@ class _Formulas:
                 and f.bottom > y + em * 0.5
                 and _within(f, x, right, em * 0.25)
             )
-            bottom = min(bottoms, key=lambda f: abs(f.y - y), default=None)
-            if bottom and "=" not in bottom.text and not self._mixed_below(x, right, y, bottom):
+            # A taller glyph can reach across the bar. Among competing
+            # candidates prefer a centered operand of the numerator's size.
+            bottom = min(
+                bottoms,
+                key=lambda f: (
+                    abs(f.x + f.right - x - right) > 0.2 * em,
+                    abs(f.size - top.size),
+                    abs(f.y - y),
+                ),
+                default=None,
+            )
+            if bottom and "=" not in bottom.text and not self._mixed_below(x, right, y, top, bottom):
                 fractions[id(top)] = _Fraction(top, bottom, x, right, y)
         return fractions
 
-    def _mixed_below(self, x, right, y, bottom):
-        # MuPDF can fuse the lower operand with the prose to its right. If
+    def _mixed_below(self, x, right, y, numerator, bottom):
+        # MuPDF can fuse the lower operand with the prose on either side. If
         # that line already occupies the space under this bar, don't use a
         # symbol from below it. A second horizontal stroke is not evidence.
-        if _middle(bottom) - y < 0.46 * self.em:
+        if _middle(bottom) - y < 0.3 * self.em:
             return False
+
+        def rank(upper, lower):
+            # Use the same type height first, then the distance to the bar.
+            mismatch = abs((lower - upper) - (numerator.bottom - numerator.y)) > 0.1 * numerator.size
+            return mismatch, (upper + lower) / 2
+
         for line in self.texts:
             if not (
-                x - 0.25 * self.em <= line.x < (x + right) / 2
-                and line.right > right
+                line.x < (x + right) / 2 < line.right
+                and (line.x < x or line.right > right)
                 and line.y <= y < line.bottom
                 and abs(_middle(line) - y) < 0.46 * self.em
                 and line.bottom > bottom.y
@@ -156,10 +172,8 @@ class _Formulas:
                 if bottom.bottom > line.bottom:
                     return True
                 continue
-            if any(
-                (top + low) / 2 > y and abs(top - y) < abs(bottom.y - y) and low < bottom.bottom
-                for top, low in ink
-            ):
+            candidate = rank(bottom.y, bottom.bottom)
+            if any((top + low) / 2 > y + 0.1 * self.em and rank(top, low) <= candidate for top, low in ink):
                 return True
         return False
 
@@ -268,11 +282,11 @@ class _Formulas:
 
     @cached_property
     def _by_denominator(self):
-        """Do not infer a numerator when more than one bar claims the same lower line."""
+        """Preserve conflicting bar claims until the distances can be compared."""
         pairs = {}
         for rule in self.fractions.values():
             key = id(rule.bottom)
-            pairs[key] = rule if key not in pairs else None
+            pairs.setdefault(key, []).append(rule)
         return pairs
 
     def _single_numerator(self, pair, host):
@@ -298,7 +312,7 @@ class _Formulas:
                 # of this numerator even when its own center lies above it.
                 if not other.math and other.bottom > host.y:
                     ink = self._bar_ink(other, pair.x, pair.right)
-                    if ink and any(host.y <= (y + low) / 2 < pair.y for y, low in ink):
+                    if ink and any(_middle(top) < (y + low) / 2 < pair.y for y, low in ink):
                         return False
             if (
                 not other.math
@@ -317,12 +331,18 @@ class _Formulas:
         # never extend the search from it to neighboring prose or displays.
         missing = []
         for line in nearby:
-            pair = self._by_denominator.get(id(line))
-            if not pair or id(pair.top) in band or id(pair.top) in self.used:
+            candidates = self._by_denominator.get(id(line), ())
+            if len(candidates) != 1:
                 continue
-            # An earlier denominator is not a missing numerator of this
-            # fraction, even if the PDF paints the lower line first.
-            if id(pair.top) in self._by_denominator:
+            pair = candidates[0]
+            if id(pair.top) in band or id(pair.top) in self.used:
+                continue
+            # A spurious underline can nominate the following numerator as
+            # its denominator. A closer (or tied) prior owner blocks recovery.
+            if any(
+                abs(pair.top.y - other.y) <= abs(pair.top.bottom - pair.y)
+                for other in self._by_denominator.get(id(pair.top), ())
+            ):
                 continue
             if self._single_numerator(pair, host):
                 missing.append(pair.top)
