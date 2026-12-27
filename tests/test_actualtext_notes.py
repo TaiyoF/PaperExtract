@@ -278,3 +278,41 @@ def test_standalone_three_module_reader_matches_note_positions(tmp_path, monkeyp
         assert order.assemble_paragraphs(page, rows, groups, {}, restore) == "¹ α^{2} > 0 and prose."
         ((line,),) = groups
         assert line.text[2:7] == "α^{2}" and line.ranges == ((2, 7),)
+
+
+@pytest.mark.parametrize("prefix", ["The word", ""])
+@pytest.mark.parametrize("x", [45.5, 46.4])
+def test_inferred_space_before_inline_math_keeps_superscript(prefix, x):
+    raw = _pdf(prefix=prefix, x=x, rise=5)
+    expected = (f"{prefix}¹ " if prefix else "¹ ") + "α^{2} > 0 and prose."
+    with pdf.open(stream=raw, filetype="pdf") as doc:
+        assert reading.paragraphs(doc[0], set(), []) == expected
+    traced = extract(raw, profile="reading", trace=True).pages[0]
+    plain = extract(raw, profile="reading", trace=False).pages[0]
+    assert traced.text == plain.text == expected
+    assert not traced.warnings and not plain.warnings
+
+
+def test_trace_preserves_attached_marker_when_splitting_same_line():
+    with pdf.open() as doc:
+        page = doc.new_page()
+        encoded = "\x04".encode("utf-16-be").hex().encode("ascii")
+
+        def mark_at(x, y, digit):
+            page.insert_text((x, y), digit, fontsize=6)
+            ref = page.get_contents()[-1]
+            doc.update_stream(
+                ref, b"/Span << /ActualText <FEFF" + encoded + b"> >> BDC\n" + doc.xref_stream(ref) + b"\nEMC"
+            )
+
+        w = pdf.get_text_length("bar foo")
+        mark_at(44 + w, 96, "2")
+        page.insert_text((44 + w + 5, 100), "people changed")
+        mark_at(40, 96, "1")
+        page.insert_text((44, 100), "bar foo ")
+        raw = doc.tobytes()
+
+    traced = extract(raw, profile="reading", trace=True).pages[0]
+    plain = extract(raw, profile="reading", trace=False).pages[0]
+    assert traced.text == plain.text == "¹ bar foo² people changed"
+    assert not traced.warnings and not plain.warnings

@@ -9,7 +9,17 @@ from typing import NamedTuple
 
 import pymupdf as pdf
 
-from .paper_math import CJK, EQUATION_NO, SUPERSCRIPT
+from .paper_math import (
+    CJK,
+    CMEX_FONT,
+    EQUATION_NO,
+    INLINE_MATH_FONT,
+    INLINE_MATH_SYMBOL,
+    NEW_TX,
+    SUPERSCRIPT,
+    TRUNCATED,
+    inline_math_line,
+)
 
 FLAGS = pdf.TEXTFLAGS_DICT & ~(pdf.TEXT_PRESERVE_IMAGES | pdf.TEXT_PRESERVE_LIGATURES)
 ACTUALTEXT_NOTES_VERSION = 1
@@ -667,6 +677,7 @@ def _leading_note(line, spans, originals):
     original = source["spans"]
     mark, following = spans[:2]
     boxes = [span["bbox"] for span in spans[1:]]
+    rebuilt_spans = None
     if following["text"][:1].isspace() and "chars" in following:
         # An inferred space can share the raised marker's baseline, even
         # when MuPDF has attached it to the following word's span.
@@ -674,8 +685,29 @@ def _leading_note(line, spans, originals):
         if not ink:
             return None
         first, glyph = ink[0]
+        shifted = abs(glyph["origin"][1] - following["origin"][1]) > 0.05
         following = dict(first, origin=glyph["origin"], bbox=glyph["bbox"])
         boxes = [c["bbox"] for _, c in ink]
+        if shifted:
+            rebuilt_spans = []
+            for s in spans[1:]:
+                if s is first:
+                    chars = [c for c in s["chars"] if not c["c"].isspace()]
+                    rebuilt_spans.append(
+                        dict(
+                            s,
+                            text=s["text"].lstrip(),
+                            origin=glyph["origin"],
+                            bbox=(
+                                min(c["bbox"][0] for c in chars),
+                                min(c["bbox"][1] for c in chars),
+                                max(c["bbox"][2] for c in chars),
+                                max(c["bbox"][3] for c in chars),
+                            ),
+                        )
+                    )
+                elif rebuilt_spans or s["text"].strip():
+                    rebuilt_spans.append(s)
     if (
         len(original) != len(spans)
         or original[0]["text"] != "\x04"
@@ -687,10 +719,42 @@ def _leading_note(line, spans, originals):
         or abs(following["bbox"][0] - mark["bbox"][2]) > 0.6 * following["size"]
     ):
         return None
-    tail = line.text[1:].lstrip()
-    cut = len(line.text) - len(tail)
-    if not tail or any(a < cut for a, _ in line.ranges):
-        return None
+    if rebuilt_spans is not None:
+        if line.math or line.cmex_display or any(
+            s["font"].rsplit("+", 1)[-1] == "txexs"
+            or CMEX_FONT.search(s["font"])
+            or (TRUNCATED.search(s["text"]) and NEW_TX.search(s["font"]))
+            for s in rebuilt_spans
+        ):
+            return None
+        has_inline_math = any(
+            INLINE_MATH_FONT.search(s["font"].rsplit("+", 1)[-1])
+            or (
+                not CJK.search(s["text"])
+                and INLINE_MATH_SYMBOL.search(s["text"])
+                and not re.search(r"[A-Za-z]{3,}", s["text"])
+            )
+            for s in rebuilt_spans
+        )
+        if has_inline_math:
+            has_bracket_pair = any("[" in s["text"] for s in rebuilt_spans) and any(
+                "]" in s["text"] for s in rebuilt_spans
+            )
+            tail, ranges = inline_math_line(rebuilt_spans, has_bracket_pair)
+            ranges = tuple(ranges)
+        elif line.ranges:
+            return None
+        else:
+            tail = line.text[1:].lstrip()
+            ranges = ()
+        if not tail:
+            return None
+    else:
+        tail = line.text[1:].lstrip()
+        cut = len(line.text) - len(tail)
+        if not tail or any(a < cut for a, _ in line.ranges):
+            return None
+        ranges = tuple((a - cut, b - cut) for a, b in line.ranges)
     body = replace(
         line,
         text=tail,
@@ -698,7 +762,7 @@ def _leading_note(line, spans, originals):
         y=min(b[1] for b in boxes),
         right=max(b[2] for b in boxes),
         bottom=max(b[3] for b in boxes),
-        ranges=tuple((a - cut, b - cut) for a, b in line.ranges),
+        ranges=ranges,
     )
     return body, mark
 

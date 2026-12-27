@@ -115,11 +115,16 @@ class PageTrace:
         if body is not None:
             # One PDF line supplied both the marker and its following text.
             # Bound them separately before projecting the math offsets.
-            (original,) = self.rows[key]
-            marker = marker._replace(source_slice=slice(0, 1))
-            self.rows[key] = (
-                original._replace(text=body.text, ranges=body.ranges, source_slice=slice(1, None)),
+            existing = self.rows[key]
+            index = next(
+                i
+                for i, p in enumerate(existing)
+                if p.sources == (key,) and p.source_slice is None and p.rule not in ("note-marker", "superscript")
             )
+            original = existing[index]
+            marker = marker._replace(source_slice=slice(0, 1))
+            updated = original._replace(text=body.text, ranges=body.ranges, source_slice=slice(1, None))
+            self.rows[key] = (*existing[:index], updated, *existing[index + 1 :])
         parts = self.rows[_key(target)]
         self.rows[_key(target)] = (marker, *parts) if prepend else (*parts, marker)
 
