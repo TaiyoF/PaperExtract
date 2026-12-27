@@ -2,7 +2,7 @@
 
 import re
 from collections import Counter
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -10,6 +10,7 @@ from pathlib import Path
 import pymupdf as pdf
 
 from . import __version__
+from ._layout import PageLayout
 from .document import Document, Page
 from .formulas import SIGNAL, Recognizer, formula_regions
 from .glyphs import corrected_bytes
@@ -39,10 +40,6 @@ def engine_id():
     }
 
 
-def _native_blocks(page):
-    return [b for b in page.get_text("blocks", sort=False) if b[6] == 0]
-
-
 _CONTENT = re.compile(
     r"[%=<>≤≥±]|(?:^|\s)(?:fig(?:ure)?|table|tab|appendix|sample|group|chapter|section|表|図)\.?\s*\d",
     re.IGNORECASE,
@@ -50,32 +47,21 @@ _CONTENT = re.compile(
 _FOLIO = re.compile(r"(?<!\S)\d{1,6}(?=\s|/|$)")
 
 
-def _margin_keys(page, block):
+def _margin_keys(block, height, page_number):
     """Vary only one plausible folio. Its offset must track physical pagination."""
-    h = page.cropbox.height
-    side = 1 if block[3] < 0.115 * h else -1 if block[1] > 0.885 * h else 0
-    text = " ".join(block[4].split()).casefold()
-    if not side or len(text) >= 210 or _CONTENT.search(text):
+    _, y, _, bottom = block["bbox"]
+    side = 1 if bottom < 0.115 * height else -1 if y > 0.885 * height else 0
+    if not side:
+        return
+    text = " ".join(block["text"].split()).casefold()
+    if len(text) >= 210 or _CONTENT.search(text):
         return
     yield side, text, None
     for match in _FOLIO.finditer(text):
         start, end = match.span()
-        offset = int(match[0]) - page.number - 1
+        offset = int(match[0]) - page_number - 1
         if not offset or start == 0 or end == len(text):
             yield side, text[:start] + "#" + text[end:], offset
-
-
-def _scan(doc, profile):
-    markers = Counter()
-    kana = chars = 0
-    for page in doc:
-        blocks = _native_blocks(page)
-        markers.update({key for b in blocks for key in _margin_keys(page, b)})
-        if profile == "auto":
-            for b in blocks:
-                chars += len(b[4])
-                kana += len(_KANA.findall(b[4]))
-    return markers, profile == "reading" or (profile == "auto" and kana >= 3 and kana * 50 >= chars)
 
 
 def _plain(text):
@@ -108,10 +94,7 @@ def _powers(text, block):
     return "".join(out) if "".join(raw) == text else text
 
 
-def _stats_order(text, details):
-    """Read a stacked partial eta-squared as ηₚ², never as the p-value."""
-    if "η²" not in text:
-        return text
+def _stacked_count(details):
     spans = [
         s
         for block in details.values()
@@ -130,21 +113,34 @@ def _stats_order(text, details):
             and max(b["size"], c["size"]) < 0.9 * a["size"]
         ):
             found += 1
+    return found
+
+
+def _stats_order(text, details=None, *, stacked=None):
+    """Read a stacked partial eta-squared as ηₚ², never as the p-value."""
+    if "η²" not in text or (stacked is None and details is None):
+        return text
+    found = _stacked_count(details) if stacked is None else stacked
     pattern = r"η²\s*p(?=\s*[=<>≤≥])"
     if found and len(re.findall(pattern, text)) == found:
         return re.sub(pattern, "ηₚ²", text)
     return text
 
 
-def _extract_page(page, original, markers, use_reader, profile):
-    raw = _native_blocks(page)
-    source = original.get_text("text", sort=False)
-    details = {
-        block["number"]: block for block in page.get_text("dict", flags=pdf.TEXTFLAGS_BLOCKS)["blocks"]
-    }
-    blocks, body = [], []
+def _native_page(page, original):
+    # Share one MuPDF parse only within this page and extraction mode. A
+    # corrected copy must never supply the original text used as evidence.
+    crop = page.cropbox
+    textpage = page.get_textpage(flags=pdf.TEXTFLAGS_BLOCKS)
+    raw = page.get_text("blocks", textpage=textpage, sort=False)
+    same_text = page is original and pdf.TEXTFLAGS_TEXT == pdf.TEXTFLAGS_BLOCKS
+    source = original.get_text("text", sort=False, textpage=textpage if same_text else None)
+    details = {block["number"]: block for block in page.get_text("dict", textpage=textpage)["blocks"]}
+    del textpage
+    blocks, powers = [], {}
     for b in raw:
-        repeated = any(markers[key] >= 3 for key in _margin_keys(page, b))
+        if b[6] != 0:
+            continue
         detail = details.get(b[5], {})
         directions = dict.fromkeys(tuple(line["dir"]) for line in detail.get("lines", []))
         blocks.append(
@@ -153,24 +149,73 @@ def _extract_page(page, original, markers, use_reader, profile):
                 "bbox": list(b[:4]),
                 "text": b[4],
                 "directions": [list(v) for v in directions],
-                "margin": repeated,
+                "margin": False,
             }
         )
-        if not repeated:
-            body.append(_powers(b[4], detail))
-    text = _stats_order("".join(body), details)
-    warnings = []
+        restored = _powers(b[4], detail)
+        if restored != b[4]:
+            powers[len(blocks) - 1] = restored
+    stacked = _stacked_count(details) if any("η" in b["text"] for b in blocks) else 0
+    result = Page(
+        page.number + 1,
+        page.get_label(),
+        crop.width,
+        crop.height,
+        page.rotation,
+        "native",
+        source,
+        "",
+        blocks,
+    )
+    return result, powers, stacked
+
+
+def _extract_pages(doc, original, profile):
+    """Count recurring margins while parsing the native text once per page.
+
+    Only the output blocks and sparse corrections survive the first pass.
+    Keep MuPDF pages, span dictionaries and text pages out of document-wide state.
+    """
+    markers = Counter()
+    kana = chars = 0
+    pending = []
+    for page in doc:
+        row = _native_page(page, page if doc is original else original[page.number])
+        item, _, _ = row
+        pending.append(row)
+        markers.update({key for b in item.blocks for key in _margin_keys(b, item.height, page.number)})
+        if profile == "auto":
+            for b in item.blocks:
+                chars += len(b["text"])
+                kana += len(_KANA.findall(b["text"]))
+    use_reader = profile == "reading" or (profile == "auto" and kana >= 3 and kana * 50 >= chars)
+    pages = []
+    for item, powers, stacked in pending:
+        body = []
+        for index, block in enumerate(item.blocks):
+            block["margin"] = any(
+                markers[key] >= 3 for key in _margin_keys(block, item.height, item.number - 1)
+            )
+            if not block["margin"]:
+                body.append(powers.get(index, block["text"]))
+        text = _stats_order("".join(body), stacked=stacked)
+        _finish_page(doc, item, text, use_reader and (profile == "reading" or _KANA.search(item.raw_text)))
+        pages.append(item)
+    return pages
+
+
+def _finish_page(doc, item, text, reflow_text):
+    warnings, source = item.warnings, item.raw_text
     if not text.strip() and source.strip():
         # Leave the body empty but retain the page and its raw blocks in the evidence.
         warnings.append("only-margins")
-    method = "native"
-    if use_reader and (profile == "reading" or _KANA.search(source)):
+    if reflow_text:
         try:
-            omitted = {b["number"] for b in blocks if b["margin"]}
-            value, kind = reflow(page, omitted)
+            omitted = {b["number"] for b in item.blocks if b["margin"]}
+            value, kind = reflow(doc[item.number - 1], omitted)
             if value.strip():
                 text = re.sub(r"\n{3,}", "\n\n", _plain(value)).strip()
-                method = kind
+                item.method = kind
             elif text.strip():
                 warnings.append("empty-reader-result")
         except (
@@ -188,18 +233,7 @@ def _extract_page(page, original, markers, use_reader, profile):
         warnings.append("no-text")
     if "\ufffd" in text or re.search(r"[\x01-\x08\x0b\x0e-\x1f\ue000-\uf8ff]|ð\d+Þ", text):
         warnings.append("check-glyphs")
-    return Page(
-        page.number + 1,
-        page.get_label(),
-        page.cropbox.width,
-        page.cropbox.height,
-        page.rotation,
-        method,
-        source,
-        text,
-        blocks,
-        warnings=warnings,
-    )
+    item.text = text
 
 
 def _layout(doc, pages, table_mode, formula_mode, recognizer):
@@ -232,13 +266,15 @@ def _layout(doc, pages, table_mode, formula_mode, recognizer):
             if page.rotation:
                 page.remove_rotation()
             chunk = {}
+            layout = PageLayout(doc, i) if i in table_set else None
             if llm is None:
                 pg.warnings.append(f"layout-unavailable: {missing}")
             else:
                 try:
-                    (candidate,) = llm.to_markdown(
-                        doc, pages=[i], page_chunks=True, show_progress=False, use_ocr=False
-                    )
+                    with layout.observe() if layout else nullcontext():
+                        (candidate,) = llm.to_markdown(
+                            doc, pages=[i], page_chunks=True, show_progress=False, use_ocr=False
+                        )
                     metadata = candidate["metadata"]
                     if metadata.get("page_number", metadata.get("page")) != i + 1:
                         raise ValueError("unexpected layout page number")
@@ -246,7 +282,10 @@ def _layout(doc, pages, table_mode, formula_mode, recognizer):
                 except Exception as exc:  # noqa: BLE001 - still try local borders and coordinates
                     pg.warnings.append(f"layout: {type(exc).__name__}")
             page = doc[i]
-            tables = select_tables(page, chunk, pg.warnings) if i in table_set else []
+            tables = []
+            if layout:
+                with layout.for_tables(page) if chunk else nullcontext():
+                    tables = select_tables(page, chunk, pg.warnings)
             formulas = formula_regions(page, chunk, recognizer, pg.warnings) if i in equation_set else []
             if pg.rotation:
                 for region in tables + formulas:
@@ -341,8 +380,7 @@ def extract(
                 corrected, changes, warnings = corrected_bytes(scratch)
             if corrected:
                 doc = stack.enter_context(pdf.open(stream=corrected, filetype="pdf"))
-        markers, use_reader = _scan(doc, profile)
-        pages = [_extract_page(page, original[page.number], markers, use_reader, profile) for page in doc]
+        pages = _extract_pages(doc, original, profile)
         fill_scans(doc, pages, scan_ocr, scan_recognizer)
         _layout(doc, pages, tables, formulas, recognizer)
     result = Document(digest, engine, options, pages, changes, warnings)

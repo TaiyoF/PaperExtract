@@ -15,14 +15,14 @@ _STOP = re.compile(r"[。！？!?：:．.]([」』”’）)])?$")
 _NEW = re.compile(r"^(?:[・•●◆■]|[【「『]|図表?\s*\d|表\s*\d|[①-⑳]|[（(][\dA-Za-z]+[）)])")
 
 
-def _vertical(page, omitted):
+def _vertical(page, omitted, data):
     # In vertical Japanese a column runs top-to-bottom and columns run right-to-left.
     # A sideways caption or individual vertical label must not reorder a horizontal article.
     if page.rotation:
         return None
     vertical = []
     total = 0
-    for b in page.get_text("dict", flags=reading.FLAGS)["blocks"]:
+    for b in data["blocks"]:
         if b["number"] in omitted:
             continue
         for line in b.get("lines", ()):
@@ -149,12 +149,14 @@ def _leading_table(rows, width):
 
 
 def reflow(page, omitted):
-    vertical = _vertical(page, omitted)
+    data = page.get_text("dict", flags=reading.FLAGS)
+    vertical = _vertical(page, omitted, data)
     if vertical:
         return vertical, "vertical"
     groups = []
     toc = {}
-    lines = list(reading.lines(page, set(), margin_blocks=omitted))
+    lines = list(reading.lines(page, set(), margin_blocks=omitted, data=data))
+    del data
     lines = _note_markers(page, lines)
     table, lines = _leading_table(lines, page.rect.width) if not page.rotation else ("", lines)
     value = reading.paragraphs_from_lines(page, lines, groups, toc, margin_blocks=omitted)
