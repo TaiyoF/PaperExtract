@@ -441,6 +441,37 @@ def test_preceding_fused_denominator_above_the_next_numerator_is_not_a_split_mar
     assert r"\frac{a}{2}" not in pg.text
 
 
+@pytest.mark.parametrize("spacing", [10, 10.5, 11, 12, 14])
+@pytest.mark.parametrize("bottom_up", [False, True])
+@pytest.mark.parametrize("size", [4, 4.5, 5, 5.5, 6])
+def test_a_nearer_denominator_wins_over_a_matching_font_in_the_next_row(spacing, bottom_up, size):
+    with pdf.open() as doc:
+        page = doc.new_page()
+        rows = [(100, "First value", "1", "2345", size), (100 + spacing, "Next value", "6", "7890", 5)]
+        for y, label, top, bottom, points in rows[::-1] if bottom_up else rows:
+            page.insert_text((108 - pdf.get_text_length(label, fontsize=10), y + 3.88), label, fontsize=10)
+            page.draw_line((112, y), (126, y), width=0.4)
+            page.insert_text((117.75, y - 1.6), top, fontname="symb", fontsize=5)
+            page.insert_text((119 - points, y + points + 0.4), bottom, fontname="symb", fontsize=points)
+        for i in range(4):
+            page.insert_text((48, 155 + 15 * i), "Other words found in this document.", fontsize=10)
+        data = doc.tobytes()
+    expected = [("First value 1/2345", ("1/2345",)), ("Next value 6/7890", ("6/7890",))]
+    pg = extract(data, profile="reading", trace=True).pages[0]
+    with pdf.open(stream=data, filetype="pdf") as doc:
+        groups = []
+        assert reading.paragraphs(doc[0], set(), groups) == pg.text
+        assert [(l.text, l.expressions) for g in groups for l in g if l.expressions] == expected
+    owners = {
+        trace["original"][slice(*s["source"])]: pg.text[slice(*s["output"])]
+        for trace in (b["trace"] for b in pg.blocks)
+        for s in trace["spans"]
+        if s["rule"] == "inline-formula"
+    }
+    assert owners["1"] == owners["2345"] == expected[0][0]
+    assert owners["6"] == owners["7890"] == expected[1][0]
+
+
 def test_several_more_distant_prior_claims_do_not_override_the_real_bar():
     host, top, bottom = _lines()
     prior = [

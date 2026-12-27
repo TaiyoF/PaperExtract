@@ -127,14 +127,15 @@ class _Formulas:
                 and f.bottom > y + em * 0.5
                 and _within(f, x, right, em * 0.25)
             )
-            # A taller glyph can reach across the bar. Among competing
-            # candidates prefer a centered operand of the numerator's size.
+            # The next row's numerator may have the same font as this one.
+            # Prefer alignment and distance to the bar, using size only for ties.
             bottom = min(
                 bottoms,
                 key=lambda f: (
                     abs(f.x + f.right - x - right) > 0.2 * em,
-                    abs(f.size - top.size),
                     abs(f.y - y),
+                    abs(_middle(f) - y),
+                    abs(f.size - top.size),
                 ),
                 default=None,
             )
