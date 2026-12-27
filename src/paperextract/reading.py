@@ -8,6 +8,8 @@ from itertools import groupby, pairwise
 
 import pymupdf as pdf
 
+from ._spatial import row_index
+
 FLAGS = pdf.TEXTFLAGS_DICT & ~(pdf.TEXT_PRESERVE_IMAGES | pdf.TEXT_PRESERVE_LIGATURES)
 CJK = re.compile(r"[\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\uff01-\uff60]")
 NUMBER = re.compile(r"[-–—]?\s*\d{1,5}\s*[-–—]?")
@@ -71,13 +73,14 @@ def running_heads(doc):
     counts = Counter()
     for i in range(min(8, len(doc))):
         page = doc[i]
-        counts.update(
-            {
-                (side, _head_key(b[4]))
-                for b in page.get_text("blocks", flags=FLAGS)
-                if (side := margin(*upright(page, b[:4])[1::2], page.cropbox.height))
-            }
-        )
+        height = page.cropbox.height
+        flipped = page.rotation == 180
+        found = set()
+        for block in page.get_text("blocks", flags=FLAGS):
+            box = upright(page, block[:4]) if flipped else block
+            if side := margin(box[1], box[3], height):
+                found.add((side, _head_key(block[4])))
+        counts.update(found)
     return {key for key, count in counts.items() if count >= 3}
 
 
@@ -122,10 +125,12 @@ from .paper_math import (
 )
 
 
-def lines(page, heads, *, margin_blocks=None):
-    data = page.get_text("dict", flags=FLAGS)
+def lines(page, heads, *, margin_blocks=None, data=None):
+    if data is None:
+        data = page.get_text("dict", flags=FLAGS)
+    flipped = page.rotation == 180
     for block in data["blocks"]:
-        _, y, _, bottom = upright(page, block["bbox"])
+        _, y, _, bottom = upright(page, block["bbox"]) if flipped else block["bbox"]
         side = margin(y, bottom, data["height"])
         group = []
         for index, line in enumerate(block.get("lines", ())):
@@ -201,7 +206,7 @@ def lines(page, heads, *, margin_blocks=None):
             style = main["flags"] & 18
             if re.search(r"(?:-W[6-9]|Bold)$", main["font"]):
                 style |= 16
-            lx, ly, lr, lb = upright(page, line["bbox"], line)
+            lx, ly, lr, lb = upright(page, line["bbox"], line) if flipped else line["bbox"]
             sz = round(main["size"], 1)
             if sz < 4.0 and len(text) <= 2 and (lr < page.rect.x0 + 4 or lx > page.rect.x1 - 4):
                 continue
@@ -359,15 +364,27 @@ def restore_formulas(page, rows, em):
         if top and bottom and "=" not in bottom.text:
             fractions[id(top)] = bottom
             fraction_rules[id(top)] = (x, right, y)
+    # All four inline searches lie within the same open band. Index only
+    # when repeated full scans would cost more than building the index.
+    index = row_index(rows) if len(prose) * len(formulas) >= 1024 else None
+    radius = 0.46 * em
     for host in prose:
         if id(host) in used:
             continue
         center = (host.y + host.bottom) / 2
+        # When most lines overlap vertically (e.g. rotated text), a full
+        # scan is cheaper than sorting a large candidate list for every host.
+        positions = index.band(center, radius, len(rows) // 2) if index is not None else None
+        if positions is None:
+            band, candidates = rows, formulas
+        else:
+            band = [rows[i] for i in positions]
+            candidates = [l for l in band if l.math]
         nearby = [
             l
-            for l in formulas
+            for l in candidates
             if id(l) not in used
-            and abs((l.y + l.bottom) / 2 - center) < 0.46 * em
+            and abs((l.y + l.bottom) / 2 - center) < radius
             and host.x - 1.5 * em <= l.right
             and l.x <= host.right + 1.5 * em
             and (CJK.search(host.text) or l.x >= host.right - 1 or l.right <= host.x + 1)
@@ -378,7 +395,7 @@ def restore_formulas(page, rows, em):
         right = max(host.right, *(l.right for l in nearby))
         fragments = [
             l
-            for l in rows
+            for l in band
             if not l.math
             and id(l) not in used
             and abs((l.y + l.bottom) / 2 - center) < 0.3 * em
@@ -388,17 +405,17 @@ def restore_formulas(page, rows, em):
         # A second expression can follow a very short fragment such as a comma.
         nearby.extend(
             l
-            for l in formulas
+            for l in candidates
             if l not in nearby
             and id(l) not in used
-            and abs((l.y + l.bottom) / 2 - center) < 0.46 * em
+            and abs((l.y + l.bottom) / 2 - center) < radius
             and any(f.x <= l.x <= f.right for f in fragments)
         )
         while True:
             right = max(l.right for l in fragments + nearby)
             extra = [
                 l
-                for l in rows
+                for l in band
                 if id(l) not in used
                 and right - 0.1 * em <= l.x <= right + em
                 and l.right > right
@@ -468,14 +485,20 @@ def restore_formulas(page, rows, em):
         return (min(line.x, rule[0]), max(line.right, rule[1])) if rule else (line.x, line.right)
 
     rest = sorted([l for l in formulas if id(l) not in used], key=lambda l: l.y)
-    for first in rest:
+    tags = [l for l in rows if EQUATION_NO.match(l.text)] if rest else []
+    start = 0
+    for position, first in enumerate(rest):
+        # Earlier items at exactly the same height are still eligible.
+        if position and first.y > rest[position - 1].y:
+            start = position
         if id(first) in used:
             continue
         group = [first]
         x, right = horizontal(first)
         bottom = first.bottom
-        for l in rest:
-            if id(l) in used or l.y < first.y or l is first:
+        for pos in range(start, len(rest)):
+            l = rest[pos]
+            if id(l) in used or l is first:
                 continue
             if l.y > bottom + 0.45 * em:
                 break
@@ -545,10 +568,9 @@ def restore_formulas(page, rows, em):
                 joined[id(top)], parts = extra
                 used.update(map(id, parts))
                 bottom = max(bottom, *(p.bottom for p in parts))
-        for l in rows:
+        for l in tags:
             if (
                 id(l) not in used
-                and EQUATION_NO.match(l.text)
                 and right - 2 <= l.x
                 and first.y - em * 0.3 <= l.y < bottom
                 and l.x - right < page.rect.width * 0.42
@@ -1252,11 +1274,13 @@ def paragraphs_from_lines(page, source_lines, groups=None, toc=None, *, margin_b
     for line in rows:
         sizes[line.size] += len(line.text)
     typical = sizes.most_common(1)[0][0]
-    body_pre = [l for l in rows if not access_strip(l, page.cropbox.width)]
-    strips_pre = [l for l in rows if access_strip(l, page.cropbox.width)]
+    crop = page.cropbox
+    body_pre, strips_pre = [], []
+    for line in rows:
+        (strips_pre if access_strip(line, crop.width) else body_pre).append(line)
     pre_margin = (
-        margin_column_order(body_pre, page.cropbox.width)
-        if all(col == 0 for col, _ in column_order(body_pre, page.cropbox.width))
+        margin_column_order(body_pre, crop.width)
+        if all(col == 0 for col, _ in column_order(body_pre, crop.width))
         else None
     )
     margin_split = None
@@ -1268,9 +1292,7 @@ def paragraphs_from_lines(page, source_lines, groups=None, toc=None, *, margin_b
     else:
         rows = restore_formulas(page, rows, typical)
     notes = {
-        l.block
-        for l in rows
-        if l.y > page.cropbox.height * 0.65 and l.size < typical * 0.95 and NOTE.match(l.text)
+        l.block for l in rows if l.y > crop.height * 0.65 and l.size < typical * 0.95 and NOTE.match(l.text)
     }
     order = article_order(page, rows, margin_split)
     order.sort(key=lambda pair: pair[1].block in notes)

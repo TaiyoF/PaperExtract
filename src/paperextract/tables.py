@@ -98,11 +98,14 @@ def _markdown_table(s, bbox):
 
 
 def _ruled_tables(page, lines):
-    raised = [
-        (pdf.Rect(line["bbox"]), _display_line(line))
-        for line in lines
-        if any(span["flags"] & pdf.TEXT_FONT_SUPERSCRIPT for span in line["spans"])
-    ]
+    # Match the text first. Keep source order within a key, since several
+    # different raised strings can normalize to the same printed value.
+    raised = {}
+    for line in lines:
+        if any(span["flags"] & pdf.TEXT_FONT_SUPERSCRIPT for span in line["spans"]):
+            display = _display_line(line)
+            box = pdf.Rect(line["bbox"])
+            raised.setdefault(_key(display), []).append((box, display))
     result = []
     for table in page.find_tables(strategy="lines").tables:
         rows = [[unwrap_label(cell) if cell else cell for cell in row] for row in table.extract()]
@@ -112,12 +115,14 @@ def _ruled_tables(page, lines):
         # position and the complete cell text agree, not a number in another cell.
         for cells, geometry in zip(rows, table.rows, strict=False):
             for i, (value, rect) in enumerate(zip(cells, geometry.cells, strict=False)):
-                if not rect or not value:
+                if not raised or not rect or not value:
                     continue
-                for box, display in raised:
-                    if (pdf.Rect(rect) & box).get_area() > box.get_area() * 0.5 and _key(value) == _key(
-                        display
-                    ):
+                for box, display in raised.get(_key(value), ()):
+                    # Skip disjoint boxes but keep MuPDF's half-area test,
+                    # including its coordinate rounding near the threshold.
+                    if rect[2] <= box.x0 or rect[0] >= box.x1 or rect[3] <= box.y0 or rect[1] >= box.y1:
+                        continue
+                    if (pdf.Rect(rect) & box).get_area() > box.get_area() * 0.5:
                         cells[i] = display
                         break
         geometry = [[list(cell) if cell else None for cell in r.cells] for r in table.rows]

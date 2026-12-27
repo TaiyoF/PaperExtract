@@ -13,6 +13,7 @@ from statistics import median
 
 import pymupdf as pdf
 
+from ._spatial import accelerator
 from .reading import COMPOUND
 
 
@@ -231,8 +232,11 @@ def _split(piece, guides, transform, display, em):
     return result
 
 
-def _assign(row, guides, em):
+def _assign(row, guides, em, columns=None):
     """Map a sparse row without shifting later values across empty cells."""
+    if columns is not None:
+        slots = columns.assign([(item.left, item.right) for item in row])
+        return None if slots is None else dict(zip(slots, row, strict=True))
     cells = {}
     last = -1
     for item in row:
@@ -252,13 +256,18 @@ def _assign(row, guides, em):
 def _fold_rows(lines, guides, em, transform, display):
     if not guides:
         return lines
+    backend = accelerator()
+    columns = backend.Columns(guides, em) if backend is not None else None
     data = []
     for line in lines:
         if len(line) < len(guides):
             split = [v for p in line for v in _split(p, guides, transform, display, em)]
-            if len(split) > len(line) and _assign(split, guides, em) is not None:
-                line = split
-        aligned = _assign(line, guides, em)
+            if len(split) > len(line):
+                aligned = _assign(split, guides, em, columns)
+                if aligned is not None:
+                    data.append((split, aligned))
+                    continue
+        aligned = _assign(line, guides, em, columns)
         data.append((line, aligned))
 
     # A full-width row with category labels can be followed by the corresponding
