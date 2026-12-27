@@ -649,7 +649,12 @@ def _matching_line(rows, line):
             for a, b in zip(row["bbox"], (line.x, line.y, line.right, line.bottom), strict=True)
         )
     ]
-    return matches[0]["spans"] if len(matches) == 1 else ()
+    if len(matches) != 1:
+        return ()
+    spans = matches[0]["spans"]
+    if spans and "chars" in spans[0]:
+        return [dict(s, text="".join(c["c"] for c in s["chars"])) for s in spans]
+    return spans
 
 
 def _leading_note(line, spans, originals):
@@ -661,6 +666,16 @@ def _leading_note(line, spans, originals):
         return None
     original = source["spans"]
     mark, following = spans[:2]
+    boxes = [span["bbox"] for span in spans[1:]]
+    if following["text"][:1].isspace() and "chars" in following:
+        # An inferred space can share the raised marker's baseline, even
+        # when MuPDF has attached it to the following word's span.
+        ink = [(s, c) for s in spans[1:] for c in s["chars"] if not c["c"].isspace()]
+        if not ink:
+            return None
+        first, glyph = ink[0]
+        following = dict(first, origin=glyph["origin"], bbox=glyph["bbox"])
+        boxes = [c["bbox"] for _, c in ink]
     if (
         len(original) != len(spans)
         or original[0]["text"] != "\x04"
@@ -676,7 +691,6 @@ def _leading_note(line, spans, originals):
     cut = len(line.text) - len(tail)
     if not tail or any(a < cut for a, _ in line.ranges):
         return None
-    boxes = [span["bbox"] for span in spans[1:]]
     body = replace(
         line,
         text=tail,
@@ -716,12 +730,10 @@ def repair_note_markers(page, rows, *, trace=None, clean_bell=False, data=None):
     if not any("\x04" in line.text or clean_bell and "\x07" in line.text for line in rows) or page.rotation:
         return rows
 
-    def page_lines(flags):
-        return [
-            row for block in page.get_text("dict", flags=flags)["blocks"] for row in block.get("lines", ())
-        ]
-
-    alternatives = page_lines(FLAGS | pdf.TEXT_IGNORE_ACTUALTEXT)
+    # Only damaged lines with a gap need character-level geometry.
+    kind = "rawdict" if any(line.text.startswith("\x04 ") for line in rows) else "dict"
+    printed = page.get_text(kind, flags=FLAGS | pdf.TEXT_IGNORE_ACTUALTEXT)
+    alternatives = [row for block in printed["blocks"] for row in block.get("lines", ())]
     originals = None
     rows = list(rows)
     for i, line in enumerate(rows):

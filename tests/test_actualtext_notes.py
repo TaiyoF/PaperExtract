@@ -104,7 +104,7 @@ def test_real_superscript_without_a_broken_mapping_keeps_its_original_rule():
     assert [s["rule"] for s in pg.blocks[0]["trace"]["spans"]] == ["reading", "superscript"]
 
 
-def _word_note(prev="The word", suffix="is 5", digit="1", base_size=11, after=False, cjk=False, ris=5):
+def _word_note(prev="The word", suffix="is 5", digit="1", base_size=11, after=False, cjk=False, ris=5, dx=4):
     font = "japan" if cjk else "helv"
     with pdf.open() as d:
         p = d.new_page()
@@ -118,15 +118,40 @@ def _word_note(prev="The word", suffix="is 5", digit="1", base_size=11, after=Fa
                 fontname=font,
             )
 
-        if not after:
+        if prev and not after:
             base()
         p.insert_text((x, 100 - ris), digit, fontsize=6)
         r = p.get_contents()[-1]
         d.update_stream(r, b"/Span << /ActualText <FEFF0004> >> BDC\n" + d.xref_stream(r) + b"\nEMC")
-        p.insert_text((x + 4, 100), suffix, fontname=font, fontsize=11)
+        p.insert_text((x + dx, 100), suffix, fontname=font, fontsize=11)
         if after:
             base()
         return d.tobytes()
+
+
+@pytest.mark.parametrize(("prefix", "rise"), [("", 4.3), ("", 5), ("The word", 5), ("The word", 6)])
+def test_inferred_space_after_note_uses_the_first_printed_letter(prefix, rise):
+    # A gap of 3.064 pt. MuPDF may put its inferred space in a separate
+    # span or borrow the marker baseline for the following span.
+    raw = _word_note(prefix, "people changed", ris=rise, dx=6.4)
+    expected = prefix + "¹ people changed"
+    pg = extract(raw, profile="reading", trace=True).pages[0]
+    assert pg.text == expected == extract(raw, profile="reading").pages[0].text
+    with pdf.open(stream=raw, filetype="pdf") as doc:
+        page = doc[0]
+        assert pg.raw_text == page.get_text("text", sort=False)
+        assert reading.paragraphs(page, set()) == expected
+        rows = reading_order.repair_note_markers(page, list(reading.lines(page, set())))
+        if prefix:
+            assert rows[-1].x == pytest.approx(136.4)
+            assert rows[-1].y == pytest.approx(88.175, abs=0.01)
+    assert not pg.warnings
+    assert [
+        (b["trace"]["original"][slice(*s["source"])], s["output"])
+        for b in pg.blocks
+        for s in b["trace"]["spans"]
+        if s["rule"] == "note-marker"
+    ] == [("\x04", [len(prefix), len(prefix) + 1])]
 
 
 def _tilted(angle):
